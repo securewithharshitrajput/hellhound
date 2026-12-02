@@ -195,6 +195,12 @@ var sensitiveTargets = []sensitiveProbe{
 // route those differently.
 var wildcardShapes = []string{"/.%s", "/.%s/config", "/%s.json", "/%s.sql", "/%s.php.bak"}
 
+// htmlProbes are the curated paths whose dangerous form IS an HTML page
+// (server status pages, phpinfo). Their matchers look for text only the
+// real page carries, so the "not an HTML page" rule is lifted for them;
+// the wildcard-shape rule still applies.
+var htmlProbes = map[string]bool{"/server-status": true, "/server-info": true, "/phpinfo.php": true}
+
 // ScanSensitive probes the curated list in one concurrent batch and returns
 // only confirmed hits. A hit must (1) return 200/206, (2) not be an HTML
 // page, (3) not have the same shape as what the target returns for random
@@ -240,7 +246,7 @@ func ScanSensitive(ctx context.Context, eng *engine.Engine, baseURL string) []Se
 		if len(bytes.TrimSpace(resp.Body)) == 0 {
 			continue
 		}
-		if looksLikeHTML(resp.Body) {
+		if looksLikeHTML(resp.Body) && !htmlProbes[probe.Path] {
 			continue
 		}
 		if matchesWildcard(resp.Body, probe.Path, wildHashes) {

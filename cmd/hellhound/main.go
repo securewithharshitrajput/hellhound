@@ -104,6 +104,13 @@ func main() {
 		showAssets   = flag.Bool("show-assets", false, "list every static asset (JS, CSS, fonts, images) found by -crawl instead of one summary line")
 		noThrottle   = flag.Bool("no-auto-throttle", false, "do not slow down automatically when the target starts timing out")
 		noColor      = flag.Bool("no-color", false, "plain output without colours (colour is only ever used on a terminal; NO_COLOR is honoured too)")
+		method       = flag.String("X", "", "HTTP method for FUZZ mode (default GET, or POST when -d is set)")
+		data         = flag.String("d", "", "request body for FUZZ mode, e.g. -d 'user=admin&pass=FUZZ'")
+		rawRequest   = flag.String("request", "", "raw HTTP request file (e.g. saved from Burp) with FUZZ where the words go; method, headers, cookies and body are replayed as written")
+		requestProto = flag.String("request-proto", "https", "protocol for -request: https or http")
+		targetList   = flag.String("l", "", "file with one target per line (\"-\" for stdin; piping targets into hellhound works too); each target is scanned in turn with the same options, report files get a per-target suffix")
+		jsonlOut     = flag.Bool("jsonl", false, "print results to stdout as JSON lines — one object per finding, crawled URL, form, security finding and API route — for piping into other tools")
+		silent       = flag.Bool("silent", false, "print only result URLs to stdout, one per line (with -jsonl: only JSON lines); no banner, log or summary — for pipelines")
 		showKnown    = flag.Bool("show-known", false, "also list pages the site already publishes (sitemap, crawled links, homepage assets); by default only discoveries are listed")
 	)
 	flag.String("config", "", "config file with one \"name = value\" per line (any flag); the command line overrides it")
@@ -126,11 +133,54 @@ func main() {
 	style.Out.On = style.Detect(os.Stdout, *noColor)
 	style.Err.On = style.Detect(os.Stderr, *noColor)
 	errw = style.LogWriter{W: os.Stderr, P: style.Err}
+	mode := modeText
+	switch {
+	case *jsonlOut:
+		mode = modeJSONL
+	case *silent:
+		mode = modeSilent
+	}
+	if *silent || *jsonlOut {
+		// stdout carries only results; in -silent the log keeps only errors.
+		style.Out.On = false
+		if *silent {
+			errw = silentWriter{w: os.Stderr}
+			*noBanner = true
+		}
+	}
 	banner.Plain = !style.Err.On
 	banner.Force = style.Err.On
-	banner.Print(*noBanner)
+	if !*silent {
+		banner.Print(*noBanner)
+	}
 
-	if *target == "" {
+	// Several targets: from -l, or piped in on stdin.
+	if *targetList != "" || (*target == "" && *rawRequest == "" && stdinIsPiped()) {
+		if *targetList != "" && *target != "" {
+			fmt.Fprintln(errw, "hellhound: invalid arguments: use -u for one target or -l for a list, not both")
+			os.Exit(2)
+		}
+		src := *targetList
+		if src == "" {
+			src = "-"
+		}
+		targets, err := readTargets(src)
+		if err != nil {
+			fmt.Fprintf(errw, "hellhound: %v\n", err)
+			os.Exit(2)
+		}
+		switch len(targets) {
+		case 0:
+			fmt.Fprintln(errw, "hellhound: invalid arguments: the target list is empty")
+			os.Exit(2)
+		case 1:
+			*target = targets[0]
+		default:
+			os.Exit(runMany(flag.CommandLine, args, targets, mode))
+		}
+	}
+
+	if *target == "" && *rawRequest == "" {
 		fmt.Fprintln(errw, "usage: hellhound -u http://target [-w wordlist.txt] [-H \"Name: value\"] [-k] [-depth 2] [-ext .bak,.old] [-json out.json]")
 		fmt.Fprintln(errw, "\nFor authorized security testing only — only point this at targets you are authorized to test.")
 		os.Exit(2)
@@ -139,11 +189,59 @@ func main() {
 		fmt.Fprintf(errw, "hellhound: %v\n", err)
 		os.Exit(2)
 	}
-	baseURL, err := normalizeTarget(*target)
+	// FUZZ anywhere (URL path or query, a header, the body) switches to
+	// keyword mode: one calibrated request template instead of directory
+	// discovery.
+	kwTmpl := discover.Template{Method: strings.ToUpper(*method), URL: *target, Body: *data}
+	if *rawRequest != "" {
+		raw, rerr := os.ReadFile(*rawRequest)
+		if rerr == nil {
+			var t discover.Template
+			if t, rerr = parseRawRequest(raw, strings.ToLower(*requestProto)); rerr == nil {
+				kwTmpl = t
+				*target = t.URL
+				for k, v := range t.Headers {
+					headers[k] = v // FUZZ headers are moved back into the template below
+				}
+				kwTmpl.Headers = nil
+			}
+		}
+		if rerr != nil {
+			fmt.Fprintf(errw, "hellhound: invalid arguments: -request %s: %v\n", *rawRequest, rerr)
+			os.Exit(2)
+		}
+		if !kwTmpl.HasKeyword() && !strings.Contains(fmt.Sprint(headers), discover.Keyword) {
+			fmt.Fprintln(errw, "hellhound: invalid arguments: the -request file has no FUZZ in it — mark where the words go")
+			os.Exit(2)
+		}
+	}
+	for k, v := range headers {
+		if strings.Contains(k, discover.Keyword) || strings.Contains(v, discover.Keyword) {
+			if kwTmpl.Headers == nil {
+				kwTmpl.Headers = map[string]string{}
+			}
+			kwTmpl.Headers[k] = v
+			delete(headers, k)
+		}
+	}
+	kwMode := kwTmpl.HasKeyword()
+	if !kwMode && (*method != "" || *data != "") {
+		fmt.Fprintln(errw, "hellhound: invalid arguments: -X and -d are for FUZZ mode — put FUZZ in -u, -H or -d where the words should go")
+		os.Exit(2)
+	}
+	var baseURL string
+	var err error
+	if kwMode {
+		baseURL, err = keywordBase(*target)
+	} else {
+		baseURL, err = normalizeTarget(*target)
+	}
 	if err != nil {
 		fmt.Fprintf(errw, "hellhound: invalid target %q: %v\n", *target, err)
 		os.Exit(2)
 	}
+	em := newEmitter(mode, baseURL)
+	defer em.flush()
 	// Input and output files are checked before anything is sent: a typo in
 	// -w must not silently fall back to the built-in list, and an
 	// unwritable report path must not be discovered after the scan.
@@ -225,11 +323,26 @@ func main() {
 	// is confined to the target's own host and port: nothing a page links
 	// to, redirects to or lists in a sitemap can pull requests elsewhere.
 	targetHost := hostOf(baseURL)
+	sameHost := func(rawURL string) bool { return hostOf(rawURL) == targetHost }
+	if kwMode && strings.Contains(strings.ToLower(targetHost), "fuzz") {
+		sameHost = keywordHostMatcher(targetHost)
+	}
 	cfg.Allow = func(rawURL string) bool {
-		return hostOf(rawURL) == targetHost && sc.Allows(rawURL)
+		return sameHost(rawURL) && sc.Allows(rawURL)
 	}
 	var prog *progress
 	cfg.AutoThrottle = !*noThrottle
+	// Rate-limit adjustments repeat as the engine probes back up and gets
+	// pushed down again; say so once, and again only if the rate keeps
+	// falling well below what was announced.
+	announced := 0
+	cfg.OnRateLimit = func(newRate int) {
+		if announced != 0 && newRate*2 > announced {
+			return
+		}
+		announced = newRate
+		prog.Println("hellhound: warning: the target is rate-limiting this scan (429); settling at about %d request(s)/sec and retrying — paths are re-checked, not skipped", newRate)
+	}
 	cfg.OnThrottle = func(newRate, timeouts int) {
 		prog.Println("hellhound: warning: %d requests timed out within 15s — the target is struggling or throttling the scan; slowing down to %d request(s)/sec (disable with -no-auto-throttle)", timeouts, newRate)
 	}
@@ -281,6 +394,17 @@ func main() {
 	}
 	defer cancelScan()
 
+	if kwMode {
+		os.Exit(runKeywordMode(ctx, eng, kwTmpl, userWords, discover.Options{
+			CalibrationN: *calibN, MatchCodes: mcSet, FilterCodes: fcSet, FilterSizes: fsSet,
+			FilterWords: fwSet, FilterLines: flSet, FilterRegex: frRe, MatchRegex: mrRe,
+			OnProgress: prog.Update,
+			OnWarning: func(_ string, err error) {
+				prog.Println("hellhound: warning: %s", report.Clean(err.Error()))
+			},
+		}, *target, em, prog, *jsonOut, *csvOut, *sarifOut))
+	}
+
 	// Fail fast on an unreachable target. Without this every phase runs
 	// against nothing and the run ends with a clean-looking "0 findings",
 	// exit 0 — indistinguishable from a real scan of a clean target.
@@ -306,6 +430,7 @@ func main() {
 	// expected to exist; the discoverer keeps them out of its "implausibly
 	// high hit rate" alarm.
 	expected := map[string]bool{}
+	var ms discover.MineStats
 	// known holds pages the site itself publishes (sitemap, crawled links).
 	// Fuzzing confirms them too, but they are not discoveries, so they are
 	// kept out of the findings list unless -show-known is set.
@@ -323,7 +448,6 @@ func main() {
 	}
 	if !*noMine {
 		fmt.Fprintf(errw, "hellhound: mining robots.txt + sitemap.xml + homepage + linked JS for target-derived words...\n")
-		var ms discover.MineStats
 		words, ms = discover.BuildWordlistStats(scanCtx, eng, baseURL, seed)
 		markExpected(seed, words)
 		origin := baseURL
@@ -371,11 +495,15 @@ func main() {
 	// land in the structured report/output files, not just the [crawl] text.
 	var crawlResults []discover.CrawlResult
 	var crawlForms []discover.Form
+	var crawlRoutes []string
 	if state != nil {
 		crawlResults = state.Crawl
 	}
 	if scanCtx.Err() == nil && *crawl {
-		crawlResults, crawlForms = runCrawl(scanCtx, eng, baseURL, *crawlDepth, *crawlMax, *crawlSimilar, *showAssets, renderer)
+		seeds := append(append([]string(nil), ms.SitemapPaths...), ms.RobotsPaths...)
+		var cs discover.CrawlStats
+		crawlResults, cs = runCrawl(scanCtx, eng, baseURL, *crawlDepth, *crawlMax, *crawlSimilar, *showAssets, renderer, seeds, em)
+		crawlForms, crawlRoutes = cs.Forms, cs.Routes
 		if cw := discover.WordsFromCrawl(crawlResults); len(cw) > 0 {
 			before := len(words)
 			prev := words
@@ -495,12 +623,14 @@ func main() {
 	}
 
 	listed := results
+	var hiddenKnown []discover.Result
 	if !*showKnown {
 		listed = results[:0:0]
 		hidden := 0
 		for _, r := range results {
 			if isKnown(known, expected, baseURL, r) {
 				hidden++
+				hiddenKnown = append(hiddenKnown, r)
 				continue
 			}
 			listed = append(listed, r)
@@ -510,6 +640,9 @@ func main() {
 		}
 	}
 	rep := report.Build(*target, listed)
+	rep.AddKnown(hiddenKnown)
+	rep.AddCrawl(crawlResults, crawlForms)
+	rep.Routes = crawlRoutes
 
 	// Tier-A security phases. Each one is independent and skippable; the
 	// combined findings land in the same report so stdout/CSV/SARIF all
@@ -527,14 +660,18 @@ func main() {
 		rep.SecurityFindings = report.CleanFindings(found)
 	}
 
-	report.WriteSummary(os.Stdout, rep)
+	if em.text() {
+		report.WriteSummary(os.Stdout, rep)
+	} else {
+		em.findings(rep, listed, hiddenKnown)
+	}
 
 	if ctx.Err() == nil {
-		runAPIDiscovery(ctx, eng, baseURL)
+		runAPIDiscovery(ctx, eng, baseURL, em)
 	}
 
 	if ctx.Err() == nil && *vhostFile != "" {
-		runVHostScan(ctx, eng, baseURL, *vhostFile, *calibN)
+		runVHostScan(ctx, eng, baseURL, *vhostFile, *calibN, em)
 	}
 
 	writeOutput("JSON", *jsonOut, rep, report.WriteJSON)
@@ -605,7 +742,13 @@ func runSecurityScans(ctx context.Context, eng *engine.Engine, baseURL string, r
 	// so the extra request volume is small).
 	findings = append(findings, discover.ScanOpenRedirects(ctx, eng, urls)...)
 
-	// 6) Test/staging/backup copies of the site (/test/, /staging/, /old/).
+	// 6) Security headers and CORS on the start page (three requests).
+	findings = append(findings, discover.ScanHeaderPolicy(ctx, eng, baseURL)...)
+
+	// 7) Directory listings behind "/x" -> "/x/" redirects.
+	findings = append(findings, discover.ScanDirectoryListings(ctx, eng, results)...)
+
+	// 8) Test/staging/backup copies of the site (/test/, /staging/, /old/).
 	findings = append(findings, discover.ScanExposedCopies(ctx, eng, baseURL, results)...)
 
 	fmt.Fprintf(errw, "hellhound: security checks done in %s — %d finding(s)\n", time.Since(start).Round(time.Millisecond), len(findings))
@@ -805,7 +948,7 @@ const (
 // Merging both groups into a single DoAll call collapses the worst case
 // to roughly one timeout, period, regardless of how the 14 paths split
 // between GET spec probes and POST GraphQL probes.
-func runAPIDiscovery(ctx context.Context, eng *engine.Engine, baseURL string) {
+func runAPIDiscovery(ctx context.Context, eng *engine.Engine, baseURL string, em *emitter) {
 	total := len(discover.CommonSpecPaths) + len(discover.CommonGraphQLPaths)
 	start := time.Now()
 	fmt.Fprintf(errw, "hellhound: probing %d common OpenAPI/GraphQL locations...\n", total)
@@ -854,6 +997,14 @@ func runAPIDiscovery(ctx context.Context, eng *engine.Engine, baseURL string) {
 			if len(routes) == 0 {
 				continue
 			}
+			if !em.text() {
+				var rs []string
+				for _, r := range routes {
+					rs = append(rs, r.Method+" "+r.Path)
+				}
+				em.record("openapi", baseURL+p, map[string]any{"routes": rs})
+				continue
+			}
 			fmt.Printf("\n%s spec found at %s — %s\n", o.Section("openapi"), o.Bold(p), o.Bold(fmt.Sprintf("%d routes declared:", len(routes))))
 			for _, r := range routes {
 				fmt.Printf("    %s %s\n", methodStyle(o, fmt.Sprintf("%-7s", report.Clean(r.Method))), report.Clean(r.Path))
@@ -867,6 +1018,14 @@ func runAPIDiscovery(ctx context.Context, eng *engine.Engine, baseURL string) {
 				continue
 			}
 			if len(fields) == 0 {
+				continue
+			}
+			if !em.text() {
+				var fs []string
+				for _, f := range fields {
+					fs = append(fs, f.ParentType+"."+f.Field)
+				}
+				em.record("graphql", baseURL+p, map[string]any{"fields": fs})
 				continue
 			}
 			fmt.Printf("\n%s introspection enabled at %s — %s\n", o.Section("graphql"), o.Bold(p), o.Bold(fmt.Sprintf("%d root fields exposed:", len(fields))))
@@ -884,7 +1043,7 @@ func runAPIDiscovery(ctx context.Context, eng *engine.Engine, baseURL string) {
 // reachable by name). ffuf supports this via -H "Host: FUZZ", but leaves
 // filtering the default-vhost noise to the operator; here it's calibrated
 // automatically the same way path discovery is.
-func runVHostScan(ctx context.Context, eng *engine.Engine, baseURL, vhostFile string, calibN int) {
+func runVHostScan(ctx context.Context, eng *engine.Engine, baseURL, vhostFile string, calibN int, em *emitter) {
 	candidates := loadWordlistFile(vhostFile)
 	if len(candidates) == 0 {
 		fmt.Fprintf(errw, "hellhound: warning: -vhosts file %s had no usable entries, skipping vhost scan\n", vhostFile)
@@ -892,6 +1051,12 @@ func runVHostScan(ctx context.Context, eng *engine.Engine, baseURL, vhostFile st
 	}
 	fmt.Fprintf(errw, "\nhellhound: vhost scanning %s with %d candidate hostname(s)...\n", baseURL, len(candidates))
 	results := discover.VHostScan(ctx, eng, baseURL, candidates, calibN)
+	if !em.text() {
+		for _, r := range results {
+			em.record("vhost", "", map[string]any{"host": r.Host, "status": r.Status, "length": r.Length, "reason": r.Reason})
+		}
+		return
+	}
 	if len(results) == 0 {
 		fmt.Printf("\n%s no distinct virtual hosts found (every candidate matched the default-vhost baseline)\n", style.Out.Section("vhost"))
 		return
@@ -906,12 +1071,12 @@ func runVHostScan(ctx context.Context, eng *engine.Engine, baseURL, vhostFile st
 // runCrawl follows real links from the target to surface pages no wordlist
 // could guess — the one job a pure fuzzer structurally can't do, and the
 // gap this closes versus katana.
-func runCrawl(ctx context.Context, eng *engine.Engine, baseURL string, depth, maxPages, maxSimilar int, showAssets bool, render discover.Renderer) ([]discover.CrawlResult, []discover.Form) {
+func runCrawl(ctx context.Context, eng *engine.Engine, baseURL string, depth, maxPages, maxSimilar int, showAssets bool, render discover.Renderer, seeds []string, em *emitter) ([]discover.CrawlResult, discover.CrawlStats) {
 	start := time.Now()
 	fmt.Fprintf(errw, "\nhellhound: crawling %s for linked pages (max depth %d, max %d pages)...\n", baseURL, depth, maxPages)
 	renderErrs := 0
 	results, stats := discover.CrawlOpts(ctx, eng, baseURL, discover.CrawlConfig{
-		MaxDepth: depth, MaxPages: maxPages, Render: render, MaxSimilar: maxSimilar,
+		MaxDepth: depth, MaxPages: maxPages, Render: render, MaxSimilar: maxSimilar, Seeds: seeds,
 		OnRenderError: func(pageURL string, err error) {
 			if renderErrs++; renderErrs <= 3 {
 				fmt.Fprintf(errw, "hellhound: warning: could not render %s: %s\n", report.Clean(pageURL), report.Clean(err.Error()))
@@ -920,6 +1085,16 @@ func runCrawl(ctx context.Context, eng *engine.Engine, baseURL string, depth, ma
 	})
 	if renderErrs > 3 {
 		fmt.Fprintf(errw, "hellhound: warning: %d more page(s) could not be rendered\n", renderErrs-3)
+	}
+	if !em.text() {
+		em.crawl(results, stats.Forms)
+		for _, r := range stats.Routes {
+			if em.mode == modeJSONL {
+				em.record("route", "", map[string]any{"route": r})
+			}
+		}
+		fmt.Fprintf(errw, "hellhound: crawl done in %s\n", time.Since(start).Round(time.Millisecond))
+		return results, stats
 	}
 	if len(results) == 0 {
 		fmt.Printf("\n%s no additional linked pages found\n", style.Out.Section("crawl"))
@@ -964,8 +1139,9 @@ func runCrawl(ctx context.Context, eng *engine.Engine, baseURL string, depth, ma
 		}
 	}
 	printForms(stats.Forms)
+	printRoutes(stats.Routes)
 	fmt.Fprintf(errw, "hellhound: crawl done in %s\n", time.Since(start).Round(time.Millisecond))
-	return results, stats.Forms
+	return results, stats
 }
 
 // methodStyle colours an HTTP method: reads green, writes yellow, DELETE red.
@@ -979,6 +1155,40 @@ func methodStyle(o style.Palette, m string) string {
 		return o.Red(m)
 	}
 	return m
+}
+
+// printRoutes lists client-side routes found in the site's JavaScript.
+func printRoutes(routes []string) {
+	if len(routes) == 0 {
+		return
+	}
+	o := style.Out
+	fmt.Printf("\n%s %s %s\n", o.Section("routes"), o.Bold(fmt.Sprintf("%d client-side route(s) defined in JavaScript", len(routes))), o.Grey("(open them in a browser as /#/route or /route):"))
+	shown := routes
+	if len(shown) > 60 {
+		shown = shown[:60]
+	}
+	for _, r := range shown {
+		label := report.Clean(r)
+		if adminRoute(r) {
+			label = o.Yellow(label) + o.Grey("  ← admin / debug")
+		}
+		fmt.Printf("    %s\n", label)
+	}
+	if len(routes) > len(shown) {
+		fmt.Printf("    %s\n", o.Grey(fmt.Sprintf("+ %d more in -json / -jsonl output", len(routes)-len(shown))))
+	}
+}
+
+// adminRoute reports whether a route name suggests a privileged screen.
+func adminRoute(r string) bool {
+	l := strings.ToLower(r)
+	for _, k := range []string{"admin", "debug", "internal", "manage", "staff", "console", "score", "secret", "config", "setting"} {
+		if strings.Contains(l, k) {
+			return true
+		}
+	}
+	return false
 }
 
 // printForms lists the forms the crawl saw. They are only described: a form

@@ -104,8 +104,8 @@ func TestResumeFromCheckpointEqualsFullScan(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seg := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 		dir := "/"
-		if len(seg) > 1 {
-			dir = "/" + seg[0]
+		if len(seg) > 1 || (strings.HasSuffix(r.URL.Path, "/") && seg[0] != "") {
+			dir = "/" + seg[0] // "/d1/x", and "/d1/" (the directory's own index), belong to /d1
 		}
 		n, _ := perDir.LoadOrStore(dir, new(atomic.Int64))
 		n.(*atomic.Int64).Add(1)

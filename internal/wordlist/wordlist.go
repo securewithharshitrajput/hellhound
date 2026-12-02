@@ -106,10 +106,25 @@ func FromJS(src []byte) []string {
 	return out
 }
 
+// RouteDefs returns the client-side routes a JavaScript router defines
+// (path:"score-board" -> "/score-board"), without parameters or wildcards.
+func RouteDefs(src []byte) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range routeDefRe.FindAllSubmatch(src, -1) {
+		p := "/" + strings.Trim(string(m[1]), "/")
+		if !seen[p] && looksLikeRoute(p) {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // routeDefRe finds router path definitions such as path:"score-board".
 // Parameterised segments (":id") and wildcards are left out by the character
 // class; they are not paths that can be requested.
-var routeDefRe = regexp.MustCompile(`\bpath\s*:\s*["']([a-zA-Z0-9_\-][a-zA-Z0-9_\-/]{1,60})["']`)
+var routeDefRe = regexp.MustCompile("\\bpath\\s*:\\s*[\"'`]([a-zA-Z0-9_\\-][a-zA-Z0-9_\\-/]{1,60})[\"'`]")
 
 // FromRobots extracts Disallow/Allow paths from a robots.txt body — these
 // are a goldmine: the site owner is explicitly telling you what exists and

@@ -4,6 +4,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -86,6 +87,10 @@ type Request struct {
 	// effect on the wire at all, so without this field vhost fuzzing would
 	// silently do nothing.
 	HostOverride string
+	// MaxBody, if larger than the engine's limit, lets this one response be
+	// read further (a JavaScript bundle whose router table sits at the end
+	// of 1.2 MB of code). It never lowers the engine's limit.
+	MaxBody int64
 	// Timeout, if set, shortens this request's timeout below the engine's
 	// (it can never lengthen it). A request that times out under its own
 	// short limit is an optional probe the server ignored, not a sign the
@@ -154,6 +159,9 @@ type Config struct {
 	AutoThrottle bool
 	// OnThrottle, if set, is told each time AutoThrottle slows down.
 	OnThrottle func(newRatePerSec, timeouts int)
+	// OnRateLimit, if set, is called when 429 answers make the engine
+	// settle on a new request rate (requests/sec).
+	OnRateLimit func(newRatePerSec int)
 	// RatePerSec caps the number of requests STARTED per second across all
 	// workers (0 = unlimited, bounded only by Concurrency). A real
 	// requests/sec ceiling, separate from concurrency: it's what keeps a
@@ -203,6 +211,14 @@ type Engine struct {
 	winSent      int64
 	// Throttles counts how many times auto-throttling slowed the scan.
 	Throttles atomic.Int64
+
+	// 429 adaptation: recent successful answers are timed so a rate limit
+	// can be met at the rate the server actually allows.
+	okMu      sync.Mutex
+	okTimes   []time.Time // when recent successful answers arrived
+	last429   time.Time   // when the last 429 arrived
+	lastRaise time.Time   // when the rate was last raised again
+	rlLimited bool        // the current rate limit was set from 429s
 
 	Sent     atomic.Int64
 	Backoffs atomic.Int64
@@ -410,20 +426,117 @@ func (e *Engine) do(ctx context.Context, r Request) Response {
 	if resp.Err != nil && ctx.Err() == nil && e.cfg.AutoThrottle && r.Timeout == 0 && isTimeout(resp.Err) {
 		e.noteTimeout()
 	}
-	// 429 is retried up to three times: after a pause every worker resumes
-	// at once, and that burst alone can trip the limit again, so a single
-	// retry leaves a tail of paths unchecked. 503 gets one retry — it can
-	// be a path's genuine answer, and each retry pauses the whole scan.
+	// 429 means "too fast": the engine settles on the rate the server is
+	// accepting (see note429) and retries — up to six times, since with
+	// the rate lowered a retry is expected to succeed rather than burst
+	// into the limit again. 503 gets one retry: it can be a path's genuine
+	// answer, and each retry pauses the whole scan.
 	for attempt := 0; e.cfg.RetryOn429 && ctx.Err() == nil; attempt++ {
-		if !(resp.Status == 429 && attempt < 3) && !(resp.Status == 503 && attempt < 1) {
+		if !(resp.Status == 429 && attempt < 6) && !(resp.Status == 503 && attempt < 1) {
 			break
 		}
 		d := retryAfter(resp.Header, 2*time.Second)
-		e.triggerBackoff(d)
+		if resp.Status == 429 {
+			e.note429(d)
+		} else {
+			e.triggerBackoff(d)
+		}
 		e.waitIfPaused(ctx)
 		resp = e.once(ctx, r)
 	}
+	if resp.Err == nil && resp.Status != 429 {
+		e.noteOK()
+	}
 	return resp
+}
+
+// noteOK records a successful answer and, once 429s have stopped for a
+// while, raises an automatically lowered rate by 10% — probing back up
+// towards what the server allows instead of staying slow for good.
+func (e *Engine) noteOK() {
+	e.okMu.Lock()
+	now := time.Now()
+	e.okTimes = append(e.okTimes, now)
+	if len(e.okTimes) > 4096 || (len(e.okTimes) > 64 && now.Sub(e.okTimes[0]) > 2*time.Second) {
+		e.okTimes = trimBefore(e.okTimes, now.Add(-time.Second))
+	}
+	raise := e.rlLimited && now.Sub(e.last429) > 5*time.Second && now.Sub(e.lastRaise) > 5*time.Second
+	if raise {
+		e.lastRaise = now
+	}
+	e.okMu.Unlock()
+	if !raise {
+		return
+	}
+	if l := e.rate.Load(); l != nil {
+		cur := l.perSec()
+		next := cur + max(1, cur/10)
+		if e.cfg.RatePerSec > 0 && next > e.cfg.RatePerSec {
+			next = e.cfg.RatePerSec
+		}
+		l.setRate(next)
+	}
+}
+
+// trimBefore drops the timestamps older than cutoff (times are in order).
+func trimBefore(ts []time.Time, cutoff time.Time) []time.Time {
+	i := 0
+	for i < len(ts) && ts[i].Before(cutoff) {
+		i++
+	}
+	return append(ts[:0], ts[i:]...)
+}
+
+// note429 reacts to a rate-limit answer. The first 429 sets the request
+// rate to 90% of the answers that succeeded in the trailing second — the
+// server's real limit — instead of pausing and bursting again, which wastes
+// a request per 429 and keeps tripping the limit. A later 429 while the
+// rate is already lowered cuts it by another 20%. The rate is never raised
+// here and never set above a -rate the operator chose; every 429 also
+// honours Retry-After with a pause.
+func (e *Engine) note429(pause time.Duration) {
+	e.okMu.Lock()
+	now := time.Now()
+	fresh := now.Sub(e.last429) > time.Second
+	e.last429 = now
+	e.okTimes = trimBefore(e.okTimes, now.Add(-time.Second))
+	trailing := len(e.okTimes)
+	limited := e.rlLimited
+	e.okMu.Unlock()
+	e.triggerBackoff(pause)
+	if !fresh {
+		return
+	}
+	cur := 0
+	if l := e.rate.Load(); l != nil {
+		cur = l.perSec()
+	}
+	var target int
+	switch {
+	case limited && cur > 0:
+		target = cur * 8 / 10
+	case trailing > 0:
+		target = trailing * 9 / 10
+	default:
+		target = max(cur, 2) / 2
+	}
+	target = max(target, 1)
+	if cur > 0 && target >= cur {
+		return
+	}
+	if l := e.rate.Load(); l != nil {
+		l.setRate(target)
+	} else {
+		e.rate.Store(newLimiter(target))
+	}
+	e.okMu.Lock()
+	e.rlLimited = true
+	e.lastRaise = now
+	e.okMu.Unlock()
+	e.Throttles.Add(1)
+	if e.cfg.OnRateLimit != nil {
+		e.cfg.OnRateLimit(target)
+	}
 }
 
 const (
@@ -537,7 +650,12 @@ func (e *Engine) once(ctx context.Context, r Request) Response {
 	}
 	var bodyReader io.Reader
 	if len(r.Body) > 0 {
-		bodyReader = byteReader(r.Body)
+		// bytes.Reader, not a home-made reader: it advances as it is read,
+		// and net/http recognises it and sends a Content-Length. The earlier
+		// reader had a value receiver, never advanced, and so streamed the
+		// same bytes forever — every POST hung until its timeout (the
+		// "requests timed out" seen during GraphQL probing on real sites).
+		bodyReader = bytes.NewReader(r.Body)
 	}
 	if r.Timeout > 0 && r.Timeout < e.cfg.Timeout {
 		var cancel context.CancelFunc
@@ -579,7 +697,11 @@ func (e *Engine) once(ctx context.Context, r Request) Response {
 	// MaxBodyBytes long" apart from "body was truncated" — io.LimitReader
 	// alone can't distinguish those, and silently truncating a large
 	// OpenAPI/GraphQL spec produces invalid JSON with no indication of why.
-	raw, readErr := io.ReadAll(io.LimitReader(hr.Body, e.cfg.MaxBodyBytes+1))
+	limit := e.cfg.MaxBodyBytes
+	if r.MaxBody > limit {
+		limit = r.MaxBody
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(hr.Body, limit+1))
 	// readErr is nil for the intentional case (hitting our own
 	// MaxBodyBytes cap — io.LimitReader just signals a clean EOF there,
 	// handled below via `truncated`). A NON-nil readErr means the read
@@ -597,10 +719,10 @@ func (e *Engine) once(ctx context.Context, r Request) Response {
 	if readErr != nil {
 		return Response{Req: r, Err: readErr, Duration: time.Since(start)}
 	}
-	truncated := int64(len(raw)) > e.cfg.MaxBodyBytes
+	truncated := int64(len(raw)) > limit
 	body := raw
 	if truncated {
-		body = raw[:e.cfg.MaxBodyBytes]
+		body = raw[:limit]
 	}
 	resp := Response{
 		Req:       r,
@@ -672,14 +794,4 @@ func countLines(b []byte) int {
 		}
 	}
 	return n
-}
-
-type byteReader []byte
-
-func (b byteReader) Read(p []byte) (int, error) {
-	if len(b) == 0 {
-		return 0, io.EOF
-	}
-	n := copy(p, b)
-	return n, nil
 }

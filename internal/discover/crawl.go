@@ -18,7 +18,13 @@ import (
 	"sync"
 
 	"github.com/securewithharshitrajput/hellhound/internal/engine"
+	"github.com/securewithharshitrajput/hellhound/internal/wordlist"
 )
+
+// maxScriptBody is how much of a JavaScript file the crawler reads. Bundles
+// of a few megabytes are common, and a router table or API base URL is
+// often near the end; everything else keeps the engine's -maxbody limit.
+const maxScriptBody = 8 << 20
 
 // fnv64a is a cheap, non-cryptographic content fingerprint — good enough to
 // recognise an exact-duplicate response body during one crawl run; it is
@@ -108,6 +114,10 @@ type CrawlConfig struct {
 	// one pattern. Following five of them shows the page; following all of
 	// them only repeats it (and, with -render, starts a browser for each).
 	MaxSimilar int
+	// Seeds are extra pages to visit as if the start page linked to them:
+	// the sitemap's pages and robots.txt's paths (katana's -kf). Paths or
+	// absolute URLs; wildcard robots rules are skipped.
+	Seeds []string
 }
 
 // CrawlStats reports what the crawl deliberately left out.
@@ -118,6 +128,11 @@ type CrawlStats struct {
 	// Forms are the distinct forms seen on crawled pages (described, never
 	// submitted).
 	Forms []Form
+	// Routes are client-side routes defined in the site's JavaScript router
+	// ("/administration"). In a hash-routed app they only exist as
+	// "#/administration", so no request can find them; they are reported,
+	// not requested.
+	Routes []string
 }
 
 // CrawlOpts is the full-featured crawl; Crawl and CrawlWith wrap it.
@@ -143,17 +158,34 @@ func CrawlOpts(ctx context.Context, eng *engine.Engine, target string, cfg Crawl
 	seen := map[string]bool{}
 	seenForms := map[string]bool{}
 	seenAssetBody := map[string]bool{}
+	seenRoute := map[string]bool{}
 	var results []CrawlResult
 
 	start := *base
 	start.Fragment = ""
 	seen[canonicalURL(&start)] = true
 	frontier := []item{{u: &start, depth: 0}}
+	for _, raw := range cfg.Seeds {
+		if strings.ContainsAny(raw, "*$") {
+			continue // robots.txt patterns, not pages
+		}
+		abs := resolveInScope(&start, raw, base.Host)
+		if abs == nil || maxDepth < 1 {
+			continue
+		}
+		if key := canonicalURL(abs); !seen[key] {
+			seen[key] = true
+			frontier = append(frontier, item{u: abs, depth: 1})
+		}
+	}
 
 	for len(frontier) > 0 && len(results) < maxPages {
 		reqs := make([]engine.Request, len(frontier))
 		for i, it := range frontier {
 			reqs[i] = engine.Request{Method: "GET", URL: it.u.String()}
+			if p := strings.ToLower(it.u.Path); strings.HasSuffix(p, ".js") || strings.HasSuffix(p, ".mjs") {
+				reqs[i].MaxBody = maxScriptBody
+			}
 		}
 		resps := eng.DoAll(ctx, reqs)
 
@@ -271,6 +303,12 @@ func CrawlOpts(ctx context.Context, eng *engine.Engine, target string, cfg Crawl
 					}
 				case strings.Contains(ct, "javascript") || strings.HasSuffix(lowerPath, ".js") || strings.HasSuffix(lowerPath, ".mjs"):
 					raws = append(raws, jsEndpoints(resp.Body)...)
+					for _, r := range wordlist.RouteDefs(resp.Body) {
+						if !seenRoute[r] {
+							seenRoute[r] = true
+							stats.Routes = append(stats.Routes, r)
+						}
+					}
 				}
 				raws = append(raws, headerLinks(resp.Header)...)
 			}

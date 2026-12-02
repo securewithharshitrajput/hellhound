@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -81,5 +82,78 @@ func TestPerRequestTimeoutCannotExceedEngineTimeout(t *testing.T) {
 	r := eng.Do(context.Background(), Request{Method: "GET", URL: srv.URL, Timeout: time.Minute})
 	if r.Err == nil || time.Since(start) > 2*time.Second {
 		t.Errorf("engine timeout not enforced: err=%v after %s", r.Err, time.Since(start))
+	}
+}
+
+// A server that answers 429 above 50 requests a second: every request must
+// end with a real answer, and the engine should settle near the allowed
+// rate instead of burning a request on every 429.
+func TestRateLimitSettlesAtAllowedRate(t *testing.T) {
+	var mu sync.Mutex
+	var window time.Time
+	count := 0
+	var served, limited atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		now := time.Now()
+		if now.Sub(window) >= time.Second {
+			window, count = now, 0
+		}
+		count++
+		over := count > 50
+		mu.Unlock()
+		if over {
+			limited.Add(1)
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(429)
+			return
+		}
+		served.Add(1)
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+	cfg := DefaultConfig()
+	cfg.Concurrency = 40
+	var settled atomic.Int64
+	cfg.OnRateLimit = func(r int) { settled.Store(int64(r)) }
+	eng := New(cfg)
+	reqs := make([]Request, 250)
+	for i := range reqs {
+		reqs[i] = Request{Method: "GET", URL: srv.URL}
+	}
+	for _, r := range eng.DoAll(context.Background(), reqs) {
+		if r.Err != nil || r.Status != 200 {
+			t.Fatalf("request ended with status %d err %v; every path should get a real answer", r.Status, r.Err)
+		}
+	}
+	if settled.Load() == 0 || settled.Load() > 50 {
+		t.Errorf("settled rate = %d, want a rate at or below the server's 50/s", settled.Load())
+	}
+	// Pause-and-burst wastes roughly one 429 per success; settling should
+	// keep the waste well below that.
+	if limited.Load() > served.Load()/2 {
+		t.Errorf("%d 429s for %d successes — the engine kept tripping the limit", limited.Load(), served.Load())
+	}
+}
+
+// A request body is sent once, with a length — a server that reads the
+// whole form must answer immediately, not wait for an endless body.
+func TestPostBodyIsSentOnce(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		if r.ContentLength != int64(len("user=admin&pass=x")) || r.FormValue("pass") != "x" {
+			w.WriteHeader(400)
+			return
+		}
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+	cfg := DefaultConfig()
+	cfg.Timeout = 2 * time.Second
+	start := time.Now()
+	r := New(cfg).Do(context.Background(), Request{Method: "POST", URL: srv.URL, Body: []byte("user=admin&pass=x"),
+		Header: map[string]string{"Content-Type": "application/x-www-form-urlencoded"}})
+	if r.Err != nil || r.Status != 200 || time.Since(start) > time.Second {
+		t.Errorf("POST: status %d err %v after %s", r.Status, r.Err, time.Since(start))
 	}
 }

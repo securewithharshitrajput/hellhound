@@ -21,7 +21,7 @@ import (
 
 // Version is the tool's displayed version. Bump this on meaningful
 // feature changes.
-const Version = "0.11.0"
+const Version = "0.12.0"
 
 // Tagline appears under the logo and in the no-TTY fallback line.
 const Tagline = "calibrated recon that classifies what it finds"
@@ -56,6 +56,10 @@ var tips = []string{
 	"tip: -profile quick|deep|gentle, or -config file, instead of retyping the same flags",
 	"tip: pages the site already links to are hidden from findings — -show-known lists them too",
 	"tip: if a firewall starts blocking the scan, hellhound drops its block pages and slows down on its own",
+	"tip: pipe targets in — subfinder -d x.com -silent | httpx -silent | hellhound -silent -crawl",
+	"tip: -jsonl prints one JSON object per result for jq, nuclei and friends",
+	"tip: -crawl lists client-side routes from the site's JavaScript router — look for /admin-style ones",
+	"tip: on a 429, hellhound settles at the rate the server allows instead of hammering it",
 }
 
 // glyphs maps each supported letter to a 5-row block-letter cell. Rows

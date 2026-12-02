@@ -56,6 +56,9 @@ func BuildWordlist(ctx context.Context, eng *engine.Engine, baseURL string, seed
 type MineStats struct {
 	Failed       []string // e.g. "homepage (403)", "robots.txt (timeout)"
 	SitemapPaths []string
+	// RobotsPaths are the Allow/Disallow paths of robots.txt — pages the
+	// owner names explicitly, often the ones they would rather not show.
+	RobotsPaths []string
 	// HomeLinks are the same-site paths the homepage itself links to: pages
 	// the site publishes, so finding them by guessing is not a discovery.
 	HomeLinks []string
@@ -103,6 +106,7 @@ func BuildWordlistStats(ctx context.Context, eng *engine.Engine, baseURL string,
 
 	if robots.Err == nil && robots.Status == 200 {
 		paths := wordlist.FromRobots(robots.Body)
+		st.RobotsPaths = paths
 		mined = append(mined, wordlist.PathToWords(paths)...)
 		for _, p := range paths { // also keep full paths verbatim, not just decomposed fragments
 			if w := strings.Trim(p, "/"); w != "" {

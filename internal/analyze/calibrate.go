@@ -27,6 +27,9 @@ type Baseline struct {
 	// unstable is set when same-status probes disagree in shape, even if
 	// there were too few of them to build a vocabulary model.
 	unstable bool
+	// jsonModels recognise JSON not-found answers by structure; keyed by
+	// "status|structure" (see jsonshape.go).
+	jsonModels map[string]*jsonModel
 }
 
 // Unstable reports whether this directory's "not found" responses differ
@@ -183,6 +186,7 @@ func (c *Calibrator) Learn(baseDir string, probes []Probe) *Baseline {
 		b.Signatures = append(b.Signatures, sig)
 	}
 	b.dynamic, b.unstable = buildDynamicModels(baseDir, probes)
+	b.jsonModels = buildJSONModels(baseDir, probes)
 	if len(b.Signatures) == 0 {
 		// Target never responded during calibration (all errors) — treat
 		// everything as potentially interesting rather than silently
@@ -199,20 +203,30 @@ func (c *Calibrator) Learn(baseDir string, probes []Probe) *Baseline {
 // word) — it is redacted from the body before hashing, since a "not
 // found" template commonly echoes the requested path/segment back
 // verbatim, which would otherwise make every miss look unique.
+// ShapeKey is the body fingerprint Classify uses as a ClusterKey, with the
+// requested path redacted from the body.
+func ShapeKey(path string, body []byte) uint64 {
+	echoed := echoedPath(path)
+	return SimHash(body, echoed, lastSegment(echoed))
+}
+
 func (c *Calibrator) Classify(baseDir, path string, resp engine.Response) Verdict {
 	baseDir = normalizeDir(baseDir)
-	echoed := echoedPath(path)
-	hash := SimHash(resp.Body, echoed, lastSegment(echoed))
 	b := c.baselines[baseDir]
 
+	// The cheap verdicts come first, before the body is fingerprinted: on
+	// an ordinary server almost every response is a plain 404, and hashing
+	// thousands of bodies only to discard them was most of the CPU time.
+	// They carry no ClusterKey; ShapeKey computes one when a caller keeps
+	// such a response anyway (-mc 404).
 	if resp.Err != nil {
-		return Verdict{Interesting: false, Reason: "request error: " + resp.Err.Error(), ClusterKey: hash}
+		return Verdict{Interesting: false, Reason: "request error: " + resp.Err.Error()}
 	}
 
 	// 429 means the target refused to answer (rate limiting), still, after
 	// the engine's backoff and retry. It says nothing about the path.
 	if resp.Status == 429 {
-		return Verdict{Interesting: false, Reason: "rate limited (429) — the target did not answer for this path", ClusterKey: hash}
+		return Verdict{Interesting: false, Reason: "rate limited (429) — the target did not answer for this path"}
 	}
 
 	// A 404 or 410 is the definition of "not found": never a discovery on
@@ -223,8 +237,11 @@ func (c *Calibrator) Classify(baseDir, path string, resp engine.Response) Verdic
 	// floods the report (seen live: /_next, /sitemap.xml reported as hits).
 	// -mc 404 can still surface them when an operator explicitly wants them.
 	if resp.Status == 404 || resp.Status == 410 {
-		return Verdict{Interesting: false, Reason: fmt.Sprintf("not found (%d)", resp.Status), ClusterKey: hash}
+		return Verdict{Interesting: false, Reason: fmt.Sprintf("not found (%d)", resp.Status)}
 	}
+
+	echoed := echoedPath(path)
+	hash := SimHash(resp.Body, echoed, lastSegment(echoed))
 
 	// Hard-404s with no baseline match are boring regardless of calibration.
 	if b == nil {
@@ -237,6 +254,13 @@ func (c *Calibrator) Classify(baseDir, path string, resp engine.Response) Verdic
 	// echoed path is part of the body), so shape (hash) is the authoritative
 	// signal; size bucket is only used to deduplicate signatures during
 	// Calibrate itself.
+	// JSON answers: compared by structure and fixed values first, which is
+	// exact where hashing and word overlap are thrown by request ids and
+	// timestamps.
+	if b.matchesJSONMiss(resp.Status, resp.Body, echoed, lastSegment(echoed)) {
+		return Verdict{Interesting: false, Reason: fmt.Sprintf("matches the not-found JSON structure (status %d)", resp.Status), ClusterKey: hash}
+	}
+
 	// Cheap first pass: candidate hash (its own path redacted) vs the
 	// baseline's stored hash (the probe's path redacted). Matches the vast
 	// majority of real soft-404s instantly.

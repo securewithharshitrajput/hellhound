@@ -8,7 +8,10 @@ package discover
 import (
 	"context"
 	"fmt"
+	"html"
+	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/securewithharshitrajput/hellhound/internal/analyze"
@@ -147,6 +150,10 @@ type Discoverer struct {
 	warnedUnstable  bool
 	warnedCatchAll  bool
 	warnedDotfiles  bool
+	// sampleFirst marks queued directories that are really pages with no
+	// directory evidence; they get a short sample pass first.
+	sampleFirst  map[string]bool
+	pagesSampled int
 	// blocked records that the target's firewall blocked the scan.
 	blocked bool
 	// catchAll records directories whose not-found answer is a 2xx.
@@ -223,10 +230,7 @@ func (d *Discoverer) Run(ctx context.Context, baseDir string) ([]Result, error) 
 
 		var recurse []string
 		if depth < d.opts.MaxDepth {
-			recurse = prioritizeRecursion(results)
-			if d.catchAll[dir] {
-				recurse = d.dropRoutes(ctx, dir, recurse)
-			}
+			recurse = d.confirmDirectories(ctx, dir, prioritizeRecursion(results), results)
 		}
 		for _, next := range recurse {
 			// Result URLs include the target's own base path; directories
@@ -274,6 +278,14 @@ func (d *Discoverer) checkpoint(queue []string, depthOf map[string]int, all []Re
 // manual overrides. forced reports whether the response is kept only
 // because of a MatchCodes override.
 func (d *Discoverer) judge(dir, path string, resp engine.Response) (v analyze.Verdict, forced bool) {
+	v, forced = d.judgeRaw(dir, path, resp)
+	if forced && v.ClusterKey == 0 && resp.Err == nil {
+		v.ClusterKey = analyze.ShapeKey(path, resp.Body) // a cheap verdict kept by -mc/-mr
+	}
+	return v, forced
+}
+
+func (d *Discoverer) judgeRaw(dir, path string, resp engine.Response) (v analyze.Verdict, forced bool) {
 	v = d.cal.Classify(dir, path, resp)
 	if resp.Err != nil {
 		return v, false
@@ -312,6 +324,12 @@ func (d *Discoverer) judge(dir, path string, resp engine.Response) (v analyze.Ve
 // scanDir calibrates one directory, fuzzes it with the wordlist (x
 // extensions), and classifies every response.
 func (d *Discoverer) scanDir(ctx context.Context, dir string, depth int) ([]Result, error) {
+	// A directory that lists its own files needs no guessing: its index
+	// names everything in it. Reading it costs one request; a wordlist pass
+	// costs thousands (on a rate-limited target, minutes).
+	if listed, ok := d.readListing(ctx, dir, depth); ok {
+		return listed, nil
+	}
 	// Calibration: fire all N random-token probes CONCURRENTLY via DoAll,
 	// then hand the batch to the analyzer. An earlier version called the
 	// engine once per probe, sequentially, each call spinning up the
@@ -418,9 +436,42 @@ func (d *Discoverer) scanDir(ctx context.Context, dir string, depth int) ([]Resu
 		}
 	}
 
-	candidates := make([]string, 0, len(d.opts.Wordlist)*len(d.opts.Extensions))
+	// A page with no evidence of being a directory gets a short sample pass
+	// first, and the full wordlist only if the sample finds something.
+	words := d.opts.Wordlist
+	var results []Result
+	total, rateLimited, expectedN := 0, 0, 0
+	if sample := sampleWords(d.opts.Expected); d.sampleFirst[dir] && len(words) > 4*len(sample) {
+		// Only worth it when the full list is much longer than the sample;
+		// with a short list the full pass costs about the same.
+		results, total, rateLimited, expectedN = d.fuzz(ctx, dir, depth, sample)
+		if len(results) == 0 {
+			d.pagesSampled++
+			return nil, nil
+		}
+		words = without(words, sample)
+	}
+	more, t, rl, en := d.fuzz(ctx, dir, depth, words)
+	results = append(results, more...)
+	total, rateLimited, expectedN = total+t, rateLimited+rl, expectedN+en
+
+	if rateLimited > 0 {
+		d.opts.OnWarning(dir, fmt.Errorf("%d of %d requests were still rate-limited (429) after backing off, so those paths were not checked — re-run with a lower -rate or -c", rateLimited, total))
+	}
+	results = d.dropBlockPages(ctx, dir, results)
+	results = d.checkDotfiles(ctx, dir, results)
+	results = d.recalibrateIfDrifted(ctx, dir, results, total-expectedN)
+	return results, nil
+}
+
+// fuzz requests every word (x extensions) in dir and returns the
+// interesting results, how many responses came back, how many of them
+// were still rate-limited, and how many candidates came from the target's
+// own words (kept out of the hit-rate alarm).
+func (d *Discoverer) fuzz(ctx context.Context, dir string, depth int, words []string) (results []Result, total, rateLimited, expectedN int) {
+	candidates := make([]string, 0, len(words)*len(d.opts.Extensions))
 	expectedCand := map[string]bool{}
-	for _, w := range d.opts.Wordlist {
+	for _, w := range words {
 		isExpected := d.opts.Expected[w]
 		for _, ext := range d.opts.Extensions {
 			if w = strings.TrimLeft(w, "/"); w == "" {
@@ -446,8 +497,6 @@ func (d *Discoverer) scanDir(ctx context.Context, dir string, depth int) ([]Resu
 		}
 	}()
 
-	var results []Result
-	total, rateLimited := 0, 0
 	for resp := range d.eng.Run(ctx, reqs) {
 		total++
 		if resp.Err == nil && resp.Status == 429 {
@@ -485,14 +534,60 @@ func (d *Discoverer) scanDir(ctx context.Context, dir string, depth int) ([]Resu
 			expected:    expectedCand[path],
 		})
 	}
+	return results, total, rateLimited, countExpected(expectedCand, total)
+}
 
-	if rateLimited > 0 {
-		d.opts.OnWarning(dir, fmt.Errorf("%d of %d requests were still rate-limited (429) after backing off, so those paths were not checked — re-run with a lower -rate or -c", rateLimited, total))
+// childWords are the names most often found inside a web directory. A page
+// with no evidence of being a directory is tested with these (plus the
+// target's own words) before it is given a full wordlist pass.
+var childWords = []string{
+	"users", "user", "admin", "api", "login", "logout", "config", "settings", "edit", "new", "create",
+	"delete", "list", "view", "show", "search", "upload", "uploads", "files", "file", "images", "img",
+	"css", "js", "static", "assets", "data", "export", "import", "backup", "backups", "logs", "log",
+	"debug", "test", "dev", "old", "tmp", "private", "internal", "v1", "v2", "docs", "help", "status",
+	"health", "metrics", "reports", "report", "dashboard", "account", "accounts", "profile", "orders",
+	"order", "products", "items", "cart", "checkout", "payments", "invoices", "billing", "manage",
+	"manager", "panel", "console", "system", "tools", "setup", "install", "update", "db", "sql", "dump",
+	".git/HEAD", ".env", "config.php", "index.php", "index.html", "home", "main", "auth", "oauth",
+	"token", "session", "password", "reset", "register", "signup", "members", "staff", "roles",
+	"permissions", "groups", "audit", "events", "notifications", "messages", "mail", "download",
+	"downloads", "media", "public", "secure", "secret", "info", "stats", "graphql", "swagger.json",
+}
+
+// sampleWords is childWords plus the target's own words (sitemap, robots,
+// crawl), which name what really exists on this site.
+func sampleWords(expected map[string]bool) []string {
+	out := append([]string(nil), childWords...)
+	seen := make(map[string]bool, len(out))
+	for _, w := range out {
+		seen[w] = true
 	}
-	results = d.dropBlockPages(ctx, dir, results)
-	results = d.checkDotfiles(ctx, dir, results)
-	results = d.recalibrateIfDrifted(ctx, dir, results, total-countExpected(expectedCand, total))
-	return results, nil
+	extra := make([]string, 0, len(expected))
+	for w := range expected {
+		if !seen[w] && !strings.Contains(w, "/") {
+			extra = append(extra, w)
+		}
+	}
+	sort.Strings(extra)
+	if len(extra) > 200 {
+		extra = extra[:200]
+	}
+	return append(out, extra...)
+}
+
+// without returns words minus the ones in drop.
+func without(words, drop []string) []string {
+	skip := make(map[string]bool, len(drop))
+	for _, w := range drop {
+		skip[w] = true
+	}
+	out := make([]string, 0, len(words))
+	for _, w := range words {
+		if !skip[w] {
+			out = append(out, w)
+		}
+	}
+	return out
 }
 
 // isGenericReason reports whether a verdict reason is one of the
@@ -644,35 +739,70 @@ func countExpected(expected map[string]bool, total int) int {
 // before a directory's results can be trusted.
 const minAnswered = 2
 
-// dropRoutes filters directory candidates under a catch-all directory (one
-// that answers paths that cannot exist with a success page). There every
-// HTML page looks like a directory, and recursing into each one repeats the
-// catch-all under every route: the single-page-app case, where a 45-product
-// catalogue turned into 45 full wordlist passes. One request per candidate
-// tells them apart: a framework route redirects "X/" to "X" (strips the
-// slash), while a real directory serves "X/" or redirects "X" to "X/".
-func (d *Discoverer) dropRoutes(ctx context.Context, dir string, candidates []string) []string {
+// confirmDirectories keeps only the recursion candidates that really are
+// directories, so a full wordlist pass is never spent inside an ordinary
+// page. ffuf recurses only on a "/x" -> "/x/" redirect; that misses
+// directories served without one (Express, many frameworks), so a page
+// answered with 200 gets one extra request instead: its slash form "/x/".
+//
+//   - "/x" redirected to "/x/": a directory (no request needed)
+//   - "/x/" answers 404/410, or fails: a page, not a directory
+//   - "/x/" redirects back to "/x" (strips the slash): a framework route
+//   - "/x/" looks like this directory's own not-found answer (a soft-404
+//     page, a single-page-app shell): not a directory
+//   - anything else ("/x/" is its own page or a listing): a directory
+//
+// Measured on the benchmark's classic site, this removes the passes inside
+// /login and /server-status (two of seven, ~9,600 requests) and, on the
+// soft-404 site, the pass inside /admin that produced its false positives.
+func (d *Discoverer) confirmDirectories(ctx context.Context, dir string, candidates []string, results []Result) []string {
 	if len(candidates) == 0 || ctx.Err() != nil {
 		return candidates
 	}
-	origin := strings.TrimSuffix(d.opts.BaseURL, d.basePath)
-	reqs := make([]engine.Request, len(candidates))
-	for i, c := range candidates {
-		reqs[i] = engine.Request{Method: "GET", URL: origin + strings.TrimRight(c, "/") + "/"}
+	byPath := make(map[string]Result, len(results))
+	for _, r := range results {
+		byPath[urlPath(r.URL)] = r
 	}
-	var keep []string
-	dropped := 0
-	for i, r := range d.eng.DoAll(ctx, reqs) {
-		c := strings.TrimRight(candidates[i], "/")
-		if r.Err == nil && r.Status >= 300 && r.Status < 400 && strings.TrimRight(pathOnly(r.RedirectTo), "/") == c && !strings.HasSuffix(pathOnly(r.RedirectTo), "/") {
-			dropped++
+	origin := strings.TrimSuffix(d.opts.BaseURL, d.basePath)
+	var keep, probe []string
+	for _, c := range candidates {
+		if r, ok := byPath[c]; ok && r.Status >= 300 && r.Status < 400 {
+			keep = append(keep, c) // looksLikeDirectory already required a slash redirect
 			continue
 		}
-		keep = append(keep, candidates[i])
+		probe = append(probe, c)
 	}
-	if dropped > 0 && !d.warnedCatchAll {
+	if len(probe) == 0 {
+		return keep
+	}
+	reqs := make([]engine.Request, len(probe))
+	for i, c := range probe {
+		reqs[i] = engine.Request{Method: "GET", URL: origin + strings.TrimRight(c, "/") + "/"}
+	}
+	routes := 0
+	for i, r := range d.eng.DoAll(ctx, reqs) {
+		c := strings.TrimRight(probe[i], "/")
+		switch {
+		case r.Status >= 300 && r.Status < 400 && strings.TrimRight(pathOnly(r.RedirectTo), "/") == c && !strings.HasSuffix(pathOnly(r.RedirectTo), "/"):
+			routes++
+			continue
+		}
+		rel := strings.TrimPrefix(c, d.basePath) + "/"
+		if v, _ := d.judge(dir, rel, r); r.Err != nil || !v.Interesting {
+			// No sign of a directory: "/x/" is a not-found answer. A page can
+			// still have children (Flask, Go's ServeMux: "/admin" is a page,
+			// "/admin/" a 404, "/admin/users" real), so it gets a short
+			// sample pass instead of being skipped or fully scanned.
+			if d.sampleFirst == nil {
+				d.sampleFirst = map[string]bool{}
+			}
+			d.sampleFirst[normalizeDir(strings.TrimPrefix(c, d.basePath))] = true
+		}
+		keep = append(keep, probe[i])
+	}
+	if routes > 0 && d.catchAll[dir] && !d.warnedCatchAll {
 		d.warnedCatchAll = true
-		d.opts.OnWarning(dir, fmt.Errorf("this site answers unknown paths with a success page and its pages strip a trailing slash (framework routes, typical of single-page apps such as Next.js) — %d such page(s) were not scanned as directories", dropped))
+		d.opts.OnWarning(dir, fmt.Errorf("this site answers unknown paths with a success page and its pages strip a trailing slash (framework routes, typical of single-page apps such as Next.js) — %d such page(s) were not scanned as directories", routes))
 	}
 	return keep
 }
@@ -1037,4 +1167,66 @@ func encodePath(p string) string {
 		}
 	}
 	return b.String()
+}
+
+// maxListed caps how many entries of one directory listing are checked.
+const maxListed = 500
+
+// readListing fetches dir's own index ("/backup/"). When it is a
+// server-generated file listing, every entry is requested once and
+// returned as a result, and ok is true: the wordlist pass for dir is not
+// needed. Listed subdirectories come back as results too, so recursion
+// continues into them.
+func (d *Discoverer) readListing(ctx context.Context, dir string, depth int) ([]Result, bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	index := d.opts.BaseURL + strings.TrimRight(dir, "/") + "/"
+	resps := d.eng.DoAll(ctx, []engine.Request{{Method: "GET", URL: index}})
+	if len(resps) != 1 || resps[0].Err != nil || resps[0].Status != 200 {
+		return nil, false
+	}
+	if _, ok := DetectDirListing(resps[0].Body); !ok {
+		return nil, false
+	}
+	base, err := url.Parse(index)
+	if err != nil {
+		return nil, false
+	}
+	seen := map[string]bool{}
+	var reqs []engine.Request
+	for _, m := range listingHrefRe.FindAllSubmatch(resps[0].Body, -1) {
+		ref, err := url.Parse(strings.TrimSpace(html.UnescapeString(string(m[1]))))
+		if err != nil {
+			continue
+		}
+		u := base.ResolveReference(ref)
+		u.RawQuery, u.Fragment = "", ""
+		// Only entries inside this directory: not its parent, not itself,
+		// not another host.
+		if u.Host != base.Host || !strings.HasPrefix(u.Path, base.Path) || u.Path == base.Path || seen[u.Path] {
+			continue
+		}
+		seen[u.Path] = true
+		reqs = append(reqs, engine.Request{Method: "GET", URL: u.String(), Meta: strings.TrimPrefix(u.Path, d.basePath)})
+		if len(reqs) >= maxListed {
+			break
+		}
+	}
+	var out []Result
+	for _, r := range d.eng.DoAll(ctx, reqs) {
+		if r.Err != nil || r.Status == 404 || r.Status == 410 {
+			continue
+		}
+		path, _ := r.Req.Meta.(string)
+		ct := r.Header.Get("Content-Type")
+		out = append(out, Result{
+			URL: r.Req.URL, Status: r.Status, Length: r.Length, Words: r.Words, Lines: r.Lines, Depth: depth,
+			ContentType: ct, RedirectTo: r.RedirectTo,
+			Verdict:     analyze.Verdict{Interesting: true, Reason: "listed in the directory index — " + describeHit(path, r.Status, ct, r.Length, r.RedirectTo), ClusterKey: analyze.ShapeKey(path, r.Body)},
+			BodyPreview: previewOf(r.Body, ct), Headers: captureHeaders(r.Header), path: path,
+		})
+	}
+	d.opts.OnWarning(dir, fmt.Errorf("this directory lists its own files (%d entries) — read them from the listing instead of guessing; wordlist pass skipped", len(reqs)))
+	return out, true
 }

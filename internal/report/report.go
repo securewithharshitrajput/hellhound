@@ -39,6 +39,37 @@ type JSONReport struct {
 	Total            int                        `json:"total_findings"`
 	Clusters         []JSONCluster              `json:"clusters"`
 	SecurityFindings []discover.SecurityFinding `json:"security_findings,omitempty"`
+	// Known are fuzzing hits the site itself links to (sitemap, crawl,
+	// homepage). The terminal summary hides them; machine output keeps them.
+	Known []JSONFinding `json:"known,omitempty"`
+	// Crawl is every URL reached by following the site's links.
+	Crawl []JSONCrawl `json:"crawl,omitempty"`
+	// Forms are the forms the crawl saw (described, never submitted).
+	Forms []discover.Form `json:"forms,omitempty"`
+	// Routes are client-side routes defined in the site's JavaScript.
+	Routes []string `json:"routes,omitempty"`
+}
+
+// JSONCrawl is one crawled URL.
+type JSONCrawl struct {
+	URL    string `json:"url"`
+	Status int    `json:"status"`
+	Depth  int    `json:"depth"`
+}
+
+// AddCrawl records crawled URLs and forms in the report.
+func (r *JSONReport) AddCrawl(crawl []discover.CrawlResult, forms []discover.Form) {
+	for _, c := range crawl {
+		r.Crawl = append(r.Crawl, JSONCrawl{URL: Clean(c.URL), Status: c.Status, Depth: c.Depth})
+	}
+	r.Forms = forms
+}
+
+// AddKnown records the hits that are pages the site already publishes.
+func (r *JSONReport) AddKnown(results []discover.Result) {
+	for _, k := range results {
+		r.Known = append(r.Known, toJSONFinding(k))
+	}
 }
 
 func toJSONFinding(r discover.Result) JSONFinding {

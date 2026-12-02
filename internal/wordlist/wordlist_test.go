@@ -70,3 +70,17 @@ func TestFromJSFindsRouterPathsWithoutLeadingSlash(t *testing.T) {
 		t.Errorf("parameterised or wildcard route leaked into candidates: %s", got)
 	}
 }
+
+func TestRouteDefs(t *testing.T) {
+	src := []byte(`{path:"score-board"},{path:'administration'},{path:"search/:q"},{path:"**"},{path:"about/"}`)
+	if got := strings.Join(RouteDefs(src), " "); got != "/score-board /administration /about" {
+		t.Errorf("RouteDefs = %q", got)
+	}
+}
+
+func TestRouteDefsBacktickTemplates(t *testing.T) {
+	src := []byte("{path:`score-board`,component:eb},{path:`administration`,component:Zs}")
+	if got := strings.Join(RouteDefs(src), " "); got != "/score-board /administration" {
+		t.Errorf("RouteDefs = %q", got)
+	}
+}

@@ -47,6 +47,11 @@ Pure brute force (ffuf) and pure crawling (katana) both treat every endpoint the
 
 Before Hellhound ever fuzzes a directory, it sends a handful of requests for paths that are almost certainly fake — then fingerprints the response (status code + a SimHash of the body, with the requested path itself redacted so an echoed-back "not found: /your-guess" page doesn't look unique every time). Every real candidate gets compared against that learned baseline. Only genuine deviations get reported.
 
+- **Pages that change on every request** (random recommendations, request ids, timestamps) switch that directory to a vocabulary model: a response made of the not-found page's own words is a miss.
+- **JSON answers are compared by structure.** An API miss such as `{"error":"user 55 not found","request_id":"9f3a…","ts":"…"}` has the same keys every time and some values that never change; a hit has other keys, or the same keys with a different fixed value (`{"found":true}` against `{"found":false}`).
+- **Recursion only goes into real directories.** A `/x` → `/x/` redirect or a real index at `/x/` gets a full pass. A plain page gets a ~110-word sample of common child names first (so Flask-style `/admin` + `/admin/users` is still found) and a full pass only if the sample hits.
+- **A directory that lists its own files is read, not guessed.** Every entry of the listing is checked (including names no wordlist has) and no wordlist pass runs there.
+
 ```mermaid
 flowchart LR
     A[Target] --> B["Calibrator<br/>(probe random fake paths)"]
@@ -69,10 +74,10 @@ flowchart LR
 ## Install
 
 ```bash
-go install github.com/securewithharshitrajput/hellhound/cmd/hellhound@v0.11.0
+go install github.com/securewithharshitrajput/hellhound/cmd/hellhound@v0.12.0
 ```
 
-(Pin to a tagged version like `@v0.11.0` rather than `@latest` — Go's module proxy caches version lookups, and `@latest` against an untagged commit can serve a stale result until the proxy's cache naturally refreshes. A tagged release doesn't have that problem.)
+(Pin to a tagged version like `@v0.12.0` rather than `@latest` — Go's module proxy caches version lookups, and `@latest` against an untagged commit can serve a stale result until the proxy's cache naturally refreshes. A tagged release doesn't have that problem.)
 
 This drops a `hellhound` binary into `$(go env GOBIN)` (usually `~/go/bin`) — the same place `ffuf`/`katana` live. Make sure that's on your `PATH` and you're done:
 
@@ -115,6 +120,11 @@ hellhound -u https://staging.internal -H "Authorization: Bearer <token>" -k
 
 # Save structured output — JSON, CSV, and SARIF (for CI code scanning) at once
 hellhound -u http://target.tld -json out.json -csv out.csv -sarif out.sarif
+
+# FUZZ anywhere: a query parameter, a POST body, a header — calibrated like paths
+hellhound -u "https://api.target.tld/user?id=FUZZ" -w ids.txt
+hellhound -u https://target.tld/login -d "user=admin&pass=FUZZ" -w passwords.txt
+hellhound -u https://target.tld/api/v1/me -H "X-Api-Version: FUZZ" -w versions.txt
 ```
 
 Sample run:
@@ -174,7 +184,10 @@ The banner at the top is randomized per run (Metasploit-style rotating tips) and
 
 | Flag | Default | What it does |
 |---|---|---|
-| `-u` | *(required)* | Target base URL |
+| `-u` | *(required unless `-l` or piped)* | Target base URL |
+| `-l` | — | File with one target per line (`-` = stdin). Targets can also simply be piped in. Each is scanned in turn with the same options; `-json`/`-csv`/`-sarif`/`-resume` files get a per-target suffix (`out.json` → `out.app.example.com.json`) |
+| `-jsonl` | `false` | Print results as JSON lines on stdout — one object per finding, known page, crawled URL, form, security finding, OpenAPI spec and GraphQL endpoint, each with `type` and `target` |
+| `-silent` | `false` | Print only result URLs on stdout, one per line, deduplicated; no banner, log or summary (errors still go to stderr). With `-jsonl`, only the JSON lines |
 | `-w` | — | Wordlist file, one word per line — merged with the built-in seed and mined words |
 | `-c` | `40` | Concurrent requests (1–1000) |
 | `-depth` | `2` | Max recursion depth (`0` = scan only the given directory) |
@@ -214,6 +227,8 @@ The banner at the top is randomized per run (Metasploit-style rotating tips) and
 | `-fl` | — | Never report responses with exactly this many lines: `-fl 1,57` |
 | `-fr` | — | Never report responses whose body matches this regex: `-fr "Access denied"`. Wins over `-mr` |
 | `-mr` | — | Always report responses whose body matches this regex, even when calibration judged them to be the not-found page |
+| `-X` | `GET` (`POST` with `-d`) | HTTP method in FUZZ mode |
+| `-d` | — | Request body in FUZZ mode, e.g. `-d 'user=admin&pass=FUZZ'` |
 | `-show-assets` | `false` | List every static asset found by `-crawl` instead of one summary line |
 | `-show-known` | `false` | Also list hits that are pages the site already publishes (sitemap, crawled links, homepage assets, `robots.txt`); by default only discoveries are listed |
 | `-no-auto-throttle` | `false` | Do not slow down automatically when the target starts timing out |
@@ -240,11 +255,12 @@ Hellhound classifies each endpoint it discovers against a dedicated set of secur
 | Check | What it looks for | Typical severity |
 |---|---|---|
 | **sensitive-file** | `.env`, `.git/config`, `.htpasswd`, `backup.sql`, `/id_rsa`, `wp-config.php.bak`, Terraform state, `/credentials.json`, 40+ well-known dangerous paths — each confirmed by content markers (no soft-404 false positives) | HIGH |
-| **dir-listing** | Response body matches the directory-index fingerprint of Apache, nginx, Python and Express (`serve-index`) — every filename enumerable, non-linked backups exposed | MEDIUM |
+| **dir-listing** | Response body matches the directory-index fingerprint of Apache, nginx, Python and Express (`serve-index`); folders found behind a `/x` → `/x/` redirect are opened to check. Raised to HIGH, naming the files, when the listing shows backups, dumps, keys, logs or password vaults (`.sql`, `.bak`, `.tar.gz`, `.pem`, `.kdbx`, rotated `.log.*`…) — every filename enumerable, non-linked backups exposed | MEDIUM |
 | **dangerous-methods** | `OPTIONS` on each discovered endpoint; flags any `Allow:` header advertising `PUT` / `DELETE` / `PATCH` (MEDIUM) or `TRACE` alone (LOW, XST primitive) | MEDIUM / LOW |
 | **open-redirect** | Any discovered URL whose query carries a redirect-shaped parameter (`url`, `next`, `redirect`, `redirect_uri`, `goto`, `return`, `callback`, …) is re-sent with a canary external URL; a 3xx `Location:` reflecting it is flagged | MEDIUM |
 | **exposed-copy** | A discovered `/test/`, `/staging/`, `/old/`, `/backup/`, `/dev/`… that serves a public HTML site. MEDIUM when its `<title>` matches the live homepage (a full copy of the site, usually running older code), LOW otherwise | MEDIUM / LOW |
 | **monitoring / debug endpoints** | `/metrics` (Prometheus), `/actuator/env` and `/actuator/heapdump` (Spring Boot), `/server-status`, `/server-info`, `/phpinfo.php` — each confirmed by content, not just a `200` | MEDIUM / HIGH |
+| **headers / CORS** | On the start page: CORS that reflects any Origin with credentials, or trusts `null` (HIGH); no clickjacking protection or the obsolete `X-Frame-Options: ALLOW-FROM`; HTTPS without HSTS; `Permissions-Policy` granting camera/microphone/geolocation to `*`; session cookies without `Secure`/`HttpOnly` (LOW); no CSP, no `nosniff` (INFO) | HIGH / LOW / INFO |
 | **info-disclosure** | `Server`, `X-Powered-By`, `X-AspNet-Version`, `X-Rails-Version`, `X-Generator`, `X-Application-Context`, etc. — deduplicated per host so a 10,000-request scan doesn't flood with the same banner | LOW / INFO |
 
 These checks are built to stay quiet on targets that answer `200` for everything (single-page apps, WAF block pages, catch-all routers):
@@ -270,7 +286,7 @@ This isn't "it compiled, ship it." The analyzer and engine were deliberately put
 - **50,000-word stress test** against a live server — found and fixed a ~0.1% false-positive edge case in redaction ordering
 - **Goroutine leak checks** across repeated scans
 
-189 tests and fuzz targets passing (every Tier-A detector carries fingerprint, false-positive-rejection and catch-all-target regression tests, plus fuzzing of everything that parses target-controlled bodies and headers), `go vet` and `gofmt` clean, zero known crashes.
+237 tests and fuzz targets passing (every Tier-A detector carries fingerprint, false-positive-rejection and catch-all-target regression tests, plus fuzzing of everything that parses target-controlled bodies and headers), `go vet` and `gofmt` clean, zero known crashes.
 
 ```bash
 go test ./...
@@ -279,6 +295,19 @@ go test ./internal/analyze/ -fuzz FuzzSimHash -fuzztime 30s
 ```
 
 ---
+
+## Pipelines
+
+hellhound reads targets from a file or a pipe and writes machine-readable results, so it slots into the usual recon chain:
+
+```bash
+subfinder -d example.com -silent | httpx -silent | hellhound -silent -crawl          # every discovered URL, one per line
+cat targets.txt | hellhound -jsonl -crawl | jq 'select(.type=="security")'         # just the security findings
+hellhound -l targets.txt -crawl -json reports/scan.json                             # one JSON report per target
+hellhound -u https://app.example.com -silent -crawl | nuclei -silent                # feed discovered URLs to nuclei
+```
+
+Each target runs in its own hellhound process, so rate limits, scope state and resume files never leak between targets. Ctrl+C stops the running scan (which still reports what it found) and starts no further targets.
 
 ## Scope
 
@@ -357,6 +386,10 @@ Precedence: profile < config file < command line.
 
 Duplicate content is collapsed, not just duplicate URLs: some dev servers (confirmed live against Juice Shop) serve the identical JS/CSS bundle under any nested path that happens to end in that filename (`/main.js`, `/section/main.js`, `/section/edit/main.js` — all byte-identical). hellhound fingerprints each static asset's body and reports/scrapes an exact repeat only once, so one relative `<script src="main.js">` on a deep page can't manufacture a cascade of fake "new pages".
 
+The crawl also starts from the pages the site names itself: every sitemap URL and every `robots.txt` path (like katana's `-kf`).
+
+**Client-side routes.** Routes defined in the site's JavaScript router (`path:"administration"`, Angular, React Router, Vue Router) are listed in a `[routes]` section, with admin/debug-looking ones highlighted. In a hash-routed app (`/#/administration`) no request can find them; on Juice Shop this lists 39 routes, including the hidden admin panel. JavaScript files are read up to 8 MB (a router table often sits at the very end of a large bundle).
+
 `-crawl-similar N` (default 5) caps how many links sharing one URL *pattern* are followed — `/products/{id}`, `/blog/post-{slug}-{id}`, `/archive/{date}` — so a 10,000-product catalogue contributes a handful of fuzz words instead of fetching every product page.
 
 ## Rendering
@@ -380,7 +413,7 @@ Hellhound is tested against a set of deliberately hostile targets, each with a k
 | `403` on dotfiles (`/.env`, `/.git/config`) | Requests one made-up dotfile in the same directory. If that is refused too, the server blocks every dotfile and those hits prove nothing, so they are removed; if it gets a not-found answer, the `403` is specific and reported as "very likely exists" |
 | Pages the site already publishes | Hits that are in the sitemap, were reached by the crawler, or are assets named on the homepage are confirmed but not listed as findings (`-show-known` lists them) |
 | Mining blocked (homepage, `robots.txt` or scripts refused) | Says which sources could not be read, so a thin wordlist or a missed tech stack is explained |
-| Rate limiting (`429`) | Backs off, retries up to three times, never reports a `429` as a finding, and says how many paths were left unchecked |
+| Rate limiting (`429`) | Settles at about 90% of the successful requests per second it just measured (the server's real limit), honours `Retry-After`, re-checks rate-limited paths (up to six tries), and probes back up 10% every 5 quiet seconds. Never reports a `429` as a finding; says how many paths were left unchecked |
 | Dropped connections | Retries a reset/closed connection once; timeouts are not retried |
 | Target under a path prefix (`-u http://host/app`) | Recurses relative to the prefix |
 | Case-insensitive servers (IIS and similar) | Detects it once and merges `/Admin`, `/ADMIN`, `/admin` into one finding and one directory |

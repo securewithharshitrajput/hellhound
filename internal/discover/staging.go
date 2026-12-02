@@ -1,6 +1,7 @@
 package discover
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"html"
@@ -73,7 +74,7 @@ func ScanExposedCopies(ctx context.Context, eng *engine.Engine, baseURL string, 
 	}
 	var out []SecurityFinding
 	for i, resp := range resps[1:] {
-		if resp.Err != nil || resp.Status != 200 || len(resp.Body) < 256 ||
+		if resp.Err != nil || resp.Status != 200 || len(bytes.TrimSpace(resp.Body)) < 64 ||
 			!strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "html") {
 			continue
 		}
