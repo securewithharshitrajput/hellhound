@@ -45,11 +45,14 @@ func keywordHostMatcher(pattern string) func(string) bool {
 
 // runKeywordMode fuzzes one request template and reports like a discovery
 // scan. It returns the process exit code.
-func runKeywordMode(ctx context.Context, eng *engine.Engine, t discover.Template, words []string, opts discover.Options,
+func runKeywordMode(ctx context.Context, eng *engine.Engine, t discover.Template, lists [][]string, mode string, opts discover.Options,
 	target string, em *emitter, prog *progress, jsonOut, csvOut, sarifOut string) int {
-	if len(words) == 0 {
+	if len(lists) == 0 {
 		fmt.Fprintln(errw, "hellhound: invalid arguments: FUZZ mode needs a wordlist (-w file)")
 		return 2
+	}
+	if mode == "" {
+		mode = "clusterbomb"
 	}
 	where := []string{}
 	if strings.Contains(t.URL, discover.Keyword) {
@@ -61,9 +64,10 @@ func runKeywordMode(ctx context.Context, eng *engine.Engine, t discover.Template
 	if strings.Contains(t.Body, discover.Keyword) {
 		where = append(where, "body")
 	}
-	fmt.Fprintf(errw, "hellhound: FUZZ mode — calibrating, then fuzzing the %s with %d words...\n", strings.Join(where, " + "), len(words))
+	fmt.Fprintf(errw, "hellhound: FUZZ mode — calibrating, then fuzzing the %s with %s (%s)...\n",
+		strings.Join(where, " + "), workload(lists, mode), mode)
 	start := time.Now()
-	results, err := discover.KeywordFuzz(ctx, eng, t, words, opts)
+	results, err := discover.KeywordFuzzMulti(ctx, eng, t, lists, mode, opts)
 	prog.Clear()
 	if err != nil {
 		fmt.Fprintf(errw, "hellhound: error: %v\n", err)
@@ -83,6 +87,32 @@ func runKeywordMode(ctx context.Context, eng *engine.Engine, t discover.Template
 		return 130
 	}
 	return 0
+}
+
+// workload describes how many requests a FUZZ run will send, so the operator
+// sees a clusterbomb's product before it starts.
+func workload(lists [][]string, mode string) string {
+	if len(lists) == 1 {
+		return fmt.Sprintf("%d words", len(lists[0]))
+	}
+	sizes := make([]string, len(lists))
+	for i, l := range lists {
+		sizes[i] = fmt.Sprint(len(l))
+	}
+	if mode == "pitchfork" {
+		n := len(lists[0])
+		for _, l := range lists[1:] {
+			if len(l) < n {
+				n = len(l)
+			}
+		}
+		return fmt.Sprintf("%s paired = %d requests", strings.Join(sizes, " × "), n)
+	}
+	total := len(lists[0])
+	for _, l := range lists[1:] {
+		total *= len(l)
+	}
+	return fmt.Sprintf("%s = %d requests", strings.Join(sizes, " × "), total)
 }
 
 // parseRawRequest reads a raw HTTP request (as saved from Burp or ZAP) and

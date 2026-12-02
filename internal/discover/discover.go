@@ -113,6 +113,10 @@ type Result struct {
 	// path is the candidate path exactly as classified (before URL
 	// encoding), kept so a finding can be re-requested and re-classified.
 	path string
+	// combo is the set of words that produced this result in FUZZ mode
+	// (words[0] filled FUZZ, words[1] filled FUZZ2, …), kept so a hit can be
+	// replayed or re-checked without re-deriving it from the URL.
+	combo []string
 	// forced marks a result reported only because of a MatchCodes override;
 	// the hit-rate safety nets neither count nor remove it.
 	forced bool

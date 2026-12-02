@@ -139,13 +139,14 @@ func absoluteAgainst(base *url.URL, raw string) string {
 
 // Form is one HTML form seen while crawling.
 type Form struct {
-	Page        string   `json:"page"`   // page the form was found on
-	Action      string   `json:"action"` // absolute URL it submits to
-	Method      string   `json:"method"` // GET or POST
-	Fields      []string `json:"fields"` // named inputs, in page order
-	HasPassword bool     `json:"has_password"`
-	HasFile     bool     `json:"has_file"`
-	HasToken    bool     `json:"has_token"` // a hidden CSRF-style field is present
+	Page        string            `json:"page"`               // page the form was found on
+	Action      string            `json:"action"`             // absolute URL it submits to
+	Method      string            `json:"method"`             // GET or POST
+	Fields      []string          `json:"fields"`             // named inputs, in page order
+	Defaults    map[string]string `json:"defaults,omitempty"` // initial value per field
+	HasPassword bool              `json:"has_password"`
+	HasFile     bool              `json:"has_file"`
+	HasToken    bool              `json:"has_token"` // a hidden CSRF-style field is present
 }
 
 var (
@@ -171,12 +172,13 @@ func attrs(s string) map[string]string {
 }
 
 // ExtractForms returns the forms in an HTML body, with actions resolved
-// against page. Forms are only described, never submitted.
+// against page. POST forms are only described; a GET form's default values
+// can be submitted by GetURL so the crawler reaches its result page.
 func ExtractForms(body []byte, page *url.URL) []Form {
 	var out []Form
 	for _, m := range formRe.FindAllSubmatch(body, 100) {
 		fa := attrs(string(m[1]))
-		f := Form{Page: page.String(), Method: strings.ToUpper(fa["method"])}
+		f := Form{Page: page.String(), Method: strings.ToUpper(fa["method"]), Defaults: map[string]string{}}
 		if f.Method != "POST" {
 			f.Method = "GET"
 		}
@@ -212,11 +214,36 @@ func ExtractForms(body []byte, page *url.URL) []Form {
 			if !seen[name] {
 				seen[name] = true
 				f.Fields = append(f.Fields, name)
+				f.Defaults[name] = ia["value"]
 			}
 		}
 		out = append(out, f)
 	}
 	return out
+}
+
+// GetURL returns the URL a GET form submits to using its default field
+// values, or "" when the form is not one the crawler may submit on its own.
+// Only idempotent GET forms without a password, file upload or CSRF token
+// qualify, so a crawl never performs a state-changing or credential-bearing
+// submission — it just reaches the result page a user would see.
+func (f Form) GetURL() string {
+	if f.Method != "GET" || f.HasPassword || f.HasFile || f.HasToken || len(f.Fields) == 0 {
+		return ""
+	}
+	u, err := url.Parse(f.Action)
+	if err != nil {
+		return ""
+	}
+	q := u.Query()
+	for _, name := range f.Fields {
+		if q.Has(name) {
+			continue
+		}
+		q.Set(name, f.Defaults[name])
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 // formKey identifies a form for de-duplication across pages: the same

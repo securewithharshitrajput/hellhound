@@ -30,10 +30,17 @@ type site struct {
 	// fuzzes this path (with FUZZ in it) using Words, and results are
 	// scored by their query string ("id=42") instead of their path.
 	FuzzPath string
-	Words    []string
-	handler  http.Handler
-	requests atomic.Int64
-	reset    func()
+	// Words2, when set, gives the site a second placeholder (FUZZ2) fuzzed
+	// from this list; Mode is the multi-wordlist mode (clusterbomb or
+	// pitchfork). FuzzPathFFUF is the same template with ffuf's named
+	// keywords (W1, W2) instead of FUZZ/FUZZ2.
+	Words2       []string
+	Mode         string
+	FuzzPathFFUF string
+	Words        []string
+	handler      http.Handler
+	requests     atomic.Int64
+	reset        func()
 }
 
 func (s *site) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -289,6 +296,40 @@ func ids(n int) []string {
 	return out
 }
 
+// multiHandler is a two-parameter API: only a specific (user, role) pair is
+// valid, so a single-wordlist scan cannot enumerate it. Misses are 200 JSON
+// with a random id, like apiHandler's.
+func multiHandler() http.Handler {
+	valid := map[string]bool{"admin/root": true, "bob/user": true, "carol/admin": true}
+	var mu sync.Mutex
+	rng := rand.New(rand.NewSource(29))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/api/access" {
+			w.WriteHeader(404)
+			fmt.Fprint(w, `{"error":"no such route"}`)
+			return
+		}
+		u, role := r.URL.Query().Get("u"), r.URL.Query().Get("r")
+		if valid[u+"/"+role] {
+			fmt.Fprintf(w, `{"user":%q,"role":%q,"found":true}`, u, role)
+			return
+		}
+		mu.Lock()
+		rid := rng.Int63n(1 << uint(20+rng.Intn(40)))
+		mu.Unlock()
+		fmt.Fprintf(w, `{"error":"no such access pair","request_id":"%x","ts":"%s"}`, rid, time.Now().Format(time.RFC3339Nano))
+	})
+}
+
+func userWords() []string {
+	return []string{"admin", "bob", "carol", "dave", "erin", "frank", "grace", "heidi", "ivan", "judy", "mallory", "oscar", "peggy", "trent", "victor", "walter"}
+}
+
+func roleWords() []string {
+	return []string{"root", "user", "admin", "auditor", "guest", "support", "operator", "viewer", "billing", "deploy", "qa", "readonly"}
+}
+
 func buildSites() []*site {
 	limited, resetLimiter := limitedHandler()
 	return []*site{
@@ -303,5 +344,9 @@ func buildSites() []*site {
 		{Name: "api-params", About: "parameter fuzzing: /api/user?id=FUZZ, misses are 200 JSON errors with a random id and timestamp", Port: 8905,
 			Truth:    map[string]string{"id=7": "param", "id=42": "param", "id=1337": "param", "id=4096": "param"},
 			FuzzPath: "/api/user?id=FUZZ", Words: ids(5000), handler: apiHandler()},
+		{Name: "api-multi", About: "two-wordlist fuzzing: /api/access?u=FUZZ&r=FUZZ2, only specific pairs are valid (clusterbomb)", Port: 8906,
+			Truth:    map[string]string{"u=admin&r=root": "param", "u=bob&r=user": "param", "u=carol&r=admin": "param"},
+			FuzzPath: "/api/access?u=FUZZ&r=FUZZ2", FuzzPathFFUF: "/api/access?u=W1&r=W2",
+			Words: userWords(), Words2: roleWords(), Mode: "clusterbomb", handler: multiHandler()},
 	}
 }

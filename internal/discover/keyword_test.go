@@ -93,3 +93,93 @@ func TestTemplateBuildEncodesByPosition(t *testing.T) {
 		t.Error("a body without -X should default to POST")
 	}
 }
+
+func TestGenerateCombos(t *testing.T) {
+	lists := [][]string{{"a", "b"}, {"1", "2", "3"}}
+	var cluster []string
+	generateCombos(lists, "clusterbomb", func(c []string) bool {
+		cluster = append(cluster, strings.Join(c, "-"))
+		return true
+	})
+	wantCluster := "a-1 a-2 a-3 b-1 b-2 b-3"
+	if got := strings.Join(cluster, " "); got != wantCluster {
+		t.Errorf("clusterbomb = %q, want %q", got, wantCluster)
+	}
+	var pitch []string
+	generateCombos(lists, "pitchfork", func(c []string) bool {
+		pitch = append(pitch, strings.Join(c, "-"))
+		return true
+	})
+	if got := strings.Join(pitch, " "); got != "a-1 b-2" {
+		t.Errorf("pitchfork = %q, want a-1 b-2", got)
+	}
+	if n := comboCount(lists, "clusterbomb"); n != 6 {
+		t.Errorf("clusterbomb count = %d, want 6", n)
+	}
+	if n := comboCount(lists, "pitchfork"); n != 2 {
+		t.Errorf("pitchfork count = %d, want 2", n)
+	}
+}
+
+func TestBuildWordsDoesNotClobberFUZZ2(t *testing.T) {
+	tmpl := Template{URL: "http://x/FUZZ/FUZZ2?p=FUZZ&q=FUZZ2"}
+	r := tmpl.buildWords([]string{"one", "two"})
+	if r.URL != "http://x/one/two?p=one&q=two" {
+		t.Errorf("URL = %q, want http://x/one/two?p=one&q=two", r.URL)
+	}
+	// A word that itself looks like a placeholder must not be expanded again.
+	r = tmpl.buildWords([]string{"FUZZ2", "FUZZ"})
+	if r.URL != "http://x/FUZZ2/FUZZ?p=FUZZ2&q=FUZZ" {
+		t.Errorf("re-expansion: URL = %q", r.URL)
+	}
+	if got := tmpl.KeywordSlots(); got != 2 {
+		t.Errorf("KeywordSlots = %d, want 2", got)
+	}
+}
+
+func TestKeywordFuzzMultiClusterbomb(t *testing.T) {
+	valid := map[string]bool{"admin/root": true, "bob/user": true}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		user, role := r.URL.Query().Get("u"), r.URL.Query().Get("r")
+		if valid[user+"/"+role] {
+			fmt.Fprintf(w, `{"user":%q,"role":%q,"found":true}`, user, role)
+			return
+		}
+		fmt.Fprintf(w, `{"error":"no such pair","request_id":"%x"}`, rand.Int63())
+	}))
+	defer srv.Close()
+	tmpl := Template{URL: srv.URL + "/api?u=FUZZ&r=FUZZ2"}
+	lists := [][]string{{"admin", "bob", "carol"}, {"root", "user", "guest"}}
+	res, err := KeywordFuzzMulti(context.Background(), testEngine(), tmpl, lists, "clusterbomb", Options{CalibrationN: 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hitWords(res); got != "admin/root bob/user" {
+		t.Errorf("hits = %q, want admin/root bob/user", got)
+	}
+}
+
+func TestKeywordFuzzMultiPitchfork(t *testing.T) {
+	valid := map[string]bool{"admin/root": true}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		user, role := r.URL.Query().Get("u"), r.URL.Query().Get("r")
+		if valid[user+"/"+role] {
+			fmt.Fprintf(w, `{"user":%q,"role":%q,"found":true}`, user, role)
+			return
+		}
+		fmt.Fprintf(w, `{"error":"no such pair","request_id":"%x"}`, rand.Int63())
+	}))
+	defer srv.Close()
+	tmpl := Template{URL: srv.URL + "/api?u=FUZZ&r=FUZZ2"}
+	// Only the first row pairs; clusterbomb would also try admin/user etc.
+	lists := [][]string{{"admin", "bob"}, {"root", "user"}}
+	res, err := KeywordFuzzMulti(context.Background(), testEngine(), tmpl, lists, "pitchfork", Options{CalibrationN: 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hitWords(res); got != "admin/root" {
+		t.Errorf("hits = %q, want admin/root", got)
+	}
+}

@@ -125,9 +125,12 @@ type CrawlStats struct {
 	// Capped maps a URL pattern to the number of links matching it that
 	// were not followed because of MaxSimilar.
 	Capped map[string]int
-	// Forms are the distinct forms seen on crawled pages (described, never
-	// submitted).
+	// Forms are the distinct forms seen on crawled pages. POST forms are
+	// described, never submitted; eligible GET forms are also submitted with
+	// their default values so the crawl reaches their result pages.
 	Forms []Form
+	// FormSubmissions counts how many GET forms the crawler submitted.
+	FormSubmissions int
 	// Routes are client-side routes defined in the site's JavaScript router
 	// ("/administration"). In a hash-routed app they only exist as
 	// "#/administration", so no request can find them; they are reported,
@@ -298,6 +301,13 @@ func CrawlOpts(ctx context.Context, eng *engine.Engine, target string, cfg Crawl
 								seenForms[k] = true
 								stats.Forms = append(stats.Forms, f)
 								raws = append(raws, f.Action)
+								// Submit an idempotent GET form with its defaults
+								// so the crawl reaches the page a user would see
+								// after searching/filtering. POST stays untouched.
+								if gu := f.GetURL(); gu != "" {
+									raws = append(raws, gu)
+									stats.FormSubmissions++
+								}
 							}
 						}
 					}

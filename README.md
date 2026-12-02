@@ -31,6 +31,7 @@ Pure brute force (ffuf) and pure crawling (katana) both treat every endpoint the
 | Soft-404 filtering | Manual `-fc`/`-fs` tuning, or none | **Auto-calibrated** per directory — probes random paths first, learns the real "not found" shape |
 | Duplicate findings | One line per hit, even for 200 identical templated pages | **Clustered** by response shape — 200 blog posts become 1 line with a count |
 | Wordlist | Static, supplied by you | **Mined from the target itself** — robots.txt, linked JS, tech fingerprinting |
+| **Multi-wordlist fuzzing** | ffuf's clusterbomb/pitchfork; katana can't | **Both modes, calibration included** — `-w users.txt -w roles.txt` fills `FUZZ` and `FUZZ2`; on a two-parameter API where misses are random JSON, hellhound filters the noise ffuf floods with |
 | API surface | Guessed path by path | **Reads the target's own OpenAPI/Swagger spec or GraphQL schema directly** when exposed — one hit yields the entire route map |
 | Virtual hosts | Not covered | **Calibrated Host-header fuzzing** finds internal vhosts DNS never advertised |
 | Link crawling | katana crawls, ffuf can't | **Both, and they feed each other**: calibrated fuzzing *and* same-origin multi-hop crawling (`-crawl`) — a page reached by following a link also seeds the fuzz wordlist, so each phase strengthens the other |
@@ -45,7 +46,7 @@ Pure brute force (ffuf) and pure crawling (katana) both treat every endpoint the
 
 ## Benchmark: hellhound vs ffuf vs katana
 
-Measured, not claimed. `go run ./bench` starts five local sites with a known ground truth and runs all three tools against them — same wordlist for every fuzzer (SecLists `common.txt`, 4,751 words), each with the flags its own docs recommend (ffuf `-ac -recursion -recursion-depth 2`, katana `-d 3 -jc -kf all`, hellhound `-crawl -depth 2`). Requests are counted by the sites themselves.
+Measured, not claimed. `go run ./bench` starts six local sites with a known ground truth and runs all three tools against them — same wordlist for every fuzzer (SecLists `common.txt`, 4,751 words), each with the flags its own docs recommend (ffuf `-ac -recursion -recursion-depth 2`, katana `-d 3 -jc -kf all`, hellhound `-crawl -depth 2`). Requests are counted by the sites themselves.
 
 | Site | What makes it hard | ffuf | katana | **hellhound** |
 |---|---|---|---|---|
@@ -54,12 +55,13 @@ Measured, not claimed. `go run ./bench` starts five local sites with a known gro
 | spa | catch-all app shell; endpoints only in JS, `robots.txt`, sitemap, headers | 4/11 | 5/11 | **11/11** |
 | rate-limited | the classic site behind a 40 req/s limit answering 429 | 3/13 | 1/13 | **13/13** (7 min — the limit allows no faster) |
 | api-params | `/api/user?id=FUZZ`; misses are 200 JSON with a random id and timestamp | 4/4 | — | 4/4 (tie) |
+| api-multi | `/api/access?u=FUZZ&r=FUZZ2`, only specific pairs valid, random-JSON misses | 2/3 · **182 false positives** | — | **3/3 · 0 false positives** |
 
 On the classic site hellhound also classifies what it found — 5 sensitive files, 2 directory listings, the exposed site copy and a password form posting over HTTP. ffuf and katana report URLs only.
 
 Raw speed, plain 404 server, 30,000 words, no recursion: hellhound ≈ 90,000 req/s, ffuf ≈ 47,000 req/s.
 
-Where they are still ahead: ffuf's multi-wordlist modes (clusterbomb/pitchfork), replay proxy and interactive mode; katana's browser that clicks through pages and fills forms, authenticated crawling and subdomain scope. On the soft-404 site hellhound takes 4.5s to ffuf's 0.3s — the cost of actually filtering.
+Where they are still ahead: ffuf's `-replay-proxy` and interactive console; katana's browser that actually *clicks* through pages and submits POST/JS-driven forms (hellhound's `-render` reads the rendered DOM and it auto-submits only idempotent GET forms), and katana's subdomain-wide crawl scope. On the soft-404 site hellhound takes 4.5s to ffuf's 0.3s — the cost of actually filtering.
 
 ## How calibration actually works
 
@@ -92,10 +94,10 @@ flowchart LR
 ## Install
 
 ```bash
-go install github.com/securewithharshitrajput/hellhound/cmd/hellhound@v0.12.1
+go install github.com/securewithharshitrajput/hellhound/cmd/hellhound@v0.13.0
 ```
 
-(Pin to a tagged version like `@v0.12.1` rather than `@latest` — Go's module proxy caches version lookups, and `@latest` against an untagged commit can serve a stale result until the proxy's cache naturally refreshes. A tagged release doesn't have that problem.)
+(Pin to a tagged version like `@v0.13.0` rather than `@latest` — Go's module proxy caches version lookups, and `@latest` against an untagged commit can serve a stale result until the proxy's cache naturally refreshes. A tagged release doesn't have that problem.)
 
 This drops a `hellhound` binary into `$(go env GOBIN)` (usually `~/go/bin`) — the same place `ffuf`/`katana` live. Make sure that's on your `PATH` and you're done:
 
@@ -123,6 +125,9 @@ hellhound -u http://target.tld
 
 # Bring your own wordlist, try backup extensions, raise concurrency
 hellhound -u https://target.tld -w wordlist.txt -ext .bak,.old,.zip -c 60
+
+# Two wordlists: FUZZ from users.txt, FUZZ2 from roles.txt (clusterbomb = every pair)
+hellhound -u 'https://target.tld/api?user=FUZZ&role=FUZZ2' -w users.txt -w roles.txt -mode clusterbomb
 
 # Hunt internal virtual hosts on a box you already have an IP for
 hellhound -u http://10.0.0.5 -vhosts vhosts.txt
@@ -206,7 +211,8 @@ The banner at the top is randomized per run (Metasploit-style rotating tips) and
 | `-l` | — | File with one target per line (`-` = stdin). Targets can also simply be piped in. Each is scanned in turn with the same options; `-json`/`-csv`/`-sarif`/`-resume` files get a per-target suffix (`out.json` → `out.app.example.com.json`) |
 | `-jsonl` | `false` | Print results as JSON lines on stdout — one object per finding, known page, crawled URL, form, security finding, OpenAPI spec and GraphQL endpoint, each with `type` and `target` |
 | `-silent` | `false` | Print only result URLs on stdout, one per line, deduplicated; no banner, log or summary (errors still go to stderr). With `-jsonl`, only the JSON lines |
-| `-w` | — | Wordlist file, one word per line — merged with the built-in seed and mined words |
+| `-w` | — | Wordlist file, one word per line, **repeatable**. In discovery mode the files are merged with the built-in seed and mined words. In FUZZ mode each `-w` feeds one placeholder: the first fills `FUZZ`, the second `FUZZ2`, … |
+| `-mode` | `clusterbomb` | FUZZ mode with several `-w`: `clusterbomb` tries every combination, `pitchfork` walks the lists in lockstep and stops at the shortest |
 | `-c` | `40` | Concurrent requests (1–1000) |
 | `-depth` | `2` | Max recursion depth (`0` = scan only the given directory) |
 | `-calibrate` | `6` | Calibration probes per directory (minimum 2; more are sent automatically when the not-found pages disagree) |
@@ -314,6 +320,28 @@ go test ./internal/analyze/ -fuzz FuzzSimHash -fuzztime 30s
 
 ---
 
+## FUZZ mode and multiple wordlists
+
+Put `FUZZ` anywhere in `-u` (path, query, subdomain), a header or the body and hellhound switches from directory discovery to a single calibrated request template. Misses are learned first, so a target that answers every guess with a 200 JSON error is still readable.
+
+```bash
+# one list, one parameter (ffuf's classic mode, with calibration)
+hellhound -u 'https://api.tld/user?id=FUZZ' -w ids.txt
+
+# replay a Burp request verbatim, fuzzing the marked spot
+hellhound -request login.req -request-proto https -w passwords.txt
+
+# two lists fill FUZZ and FUZZ2
+hellhound -u 'https://api.tld/access?user=FUZZ&role=FUZZ2' -w users.txt -w roles.txt -mode clusterbomb
+```
+
+- **`clusterbomb`** (default) tries the cartesian product — every user with every role. The progress line and the startup log show the product before it starts, so a large run is not a surprise.
+- **`pitchfork`** walks the lists in lockstep and stops at the shortest — pair line 1 of each list, then line 2, and so on.
+- The template must use as many placeholders as there are `-w` flags (`FUZZ`, `FUZZ2`, `FUZZ3`, …); a mismatch is rejected before any request is sent.
+- Calibration covers every placeholder, and a random-JSON "not found" is filtered by shape, not size — which is why the `api-multi` benchmark row finishes at 0 false positives where ffuf's `-ac` produces 182.
+
+---
+
 ## Pipelines
 
 hellhound reads targets from a file or a pipe and writes machine-readable results, so it slots into the usual recon chain:
@@ -400,7 +428,7 @@ Precedence: profile < config file < command line.
 - `<meta http-equiv="refresh">` and the response's own `Link`, `Refresh` and `Content-Location` headers
 - A redirect's `Location` target is followed as a discovery in its own right (a `/old` → `/login` redirect surfaces `/login`)
 - Every fetched `.js`/`.css` file and every inline `<script>` block is scraped for same-origin endpoints (`fetch("/api/users")`, `"/rest/admin"`) — this is how hellhound found Juice Shop's `/api/Users`, `/rest/admin` and `/rest/user/login` with no wordlist involved at all, entries no wordlist would guess
-- Forms are described (method, action, fields, password/file/CSRF-token presence) but **never submitted**; a login form, an upload form, or a password form posting over plain HTTP each become a finding
+- Forms are described (method, action, fields, password/file/CSRF-token presence). An idempotent GET form (no password, file or CSRF field) is submitted once with its default values, so the crawl reaches the result page a user would see — e.g. `/search?q=` and the pages it links to. POST forms are **never submitted**; a login form, an upload form, or a password form posting over plain HTTP each become a finding
 
 Duplicate content is collapsed, not just duplicate URLs: some dev servers (confirmed live against Juice Shop) serve the identical JS/CSS bundle under any nested path that happens to end in that filename (`/main.js`, `/section/main.js`, `/section/edit/main.js` — all byte-identical). hellhound fingerprints each static asset's body and reports/scrapes an exact repeat only once, so one relative `<script src="main.js">` on a deep page can't manufacture a cascade of fake "new pages".
 

@@ -90,16 +90,32 @@ func main() {
 			base := fmt.Sprintf("http://127.0.0.1:%d", s.Port)
 			out := filepath.Join(work, s.Name+"-"+tool)
 			start := time.Now()
-			wl := *wordlist
+			wordlists := []string{*wordlist}
+			fuzz, mode := false, ""
 			if s.FuzzPath != "" {
 				if tool == "katana" {
 					continue // a crawler does not fuzz parameters
 				}
-				wl = out + ".words"
+				fuzz = true
+				tmpl := s.FuzzPath
+				if tool == "ffuf" && s.FuzzPathFFUF != "" {
+					tmpl = s.FuzzPathFFUF // ffuf uses named keywords, not FUZZ2
+				}
+				base += tmpl
+				wl := out + ".words"
 				os.WriteFile(wl, []byte(strings.Join(s.Words, "\n")+"\n"), 0o644)
-				base += s.FuzzPath
+				wordlists = []string{wl}
+				if len(s.Words2) > 0 {
+					wl2 := out + ".words2"
+					os.WriteFile(wl2, []byte(strings.Join(s.Words2, "\n")+"\n"), 0o644)
+					wordlists = append(wordlists, wl2)
+					mode = s.Mode
+					if mode == "" {
+						mode = "clusterbomb"
+					}
+				}
 			}
-			found, sec, err := run(tool, hh, base, wl, out, *timeout)
+			found, sec, err := run(tool, hh, base, wordlists, mode, fuzz, out, *timeout)
 			r := score(s, tool, found)
 			r.Elapsed, r.Requests, r.Security = time.Since(start), s.requests.Load(), sec
 			if err != nil {
@@ -128,27 +144,45 @@ func contains(list []string, s string) bool {
 }
 
 // run executes one tool and returns the URL paths it reported.
-func run(tool, hh, base, wordlist, out string, limit time.Duration) ([]string, map[string]int, error) {
+func run(tool, hh, base string, wordlists []string, mode string, fuzz bool, out string, limit time.Duration) ([]string, map[string]int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	var cmd *exec.Cmd
 	switch tool {
 	case "ffuf":
-		if strings.Contains(base, "FUZZ") {
-			cmd = exec.CommandContext(ctx, "ffuf", "-u", base, "-w", wordlist, "-ac", "-t", "40", "-of", "json", "-o", out+".json", "-s", "-noninteractive")
-			break
+		target := base
+		if !fuzz {
+			target = base + "/FUZZ" // directory discovery
 		}
-		cmd = exec.CommandContext(ctx, "ffuf", "-u", base+"/FUZZ", "-w", wordlist, "-ac", "-recursion", "-recursion-depth", "2",
-			"-t", "40", "-of", "json", "-o", out+".json", "-s", "-noninteractive")
+		args := []string{"-u", target, "-ac", "-t", "40", "-of", "json", "-o", out + ".json", "-s", "-noninteractive"}
+		if fuzz {
+			if len(wordlists) > 1 {
+				for i, w := range wordlists {
+					args = append(args, "-w", fmt.Sprintf("%s:W%d", w, i+1))
+				}
+				args = append(args, "-mode", mode)
+			} else {
+				args = append(args, "-w", wordlists[0])
+			}
+		} else {
+			args = append(args, "-w", wordlists[0], "-recursion", "-recursion-depth", "2")
+		}
+		cmd = exec.CommandContext(ctx, "ffuf", args...)
 	case "katana":
 		cmd = exec.CommandContext(ctx, "katana", "-u", base, "-d", "3", "-jc", "-kf", "all", "-silent", "-nc", "-o", out+".txt")
 	case "hellhound":
-		if strings.Contains(base, "FUZZ") {
-			cmd = exec.CommandContext(ctx, hh, "-u", base, "-w", wordlist, "-json", out+".json", "-no-banner", "-no-progress", "-no-color")
-			break
+		args := []string{"-u", base, "-json", out + ".json", "-no-banner", "-no-progress", "-no-color"}
+		if fuzz {
+			for _, w := range wordlists {
+				args = append(args, "-w", w)
+			}
+			if len(wordlists) > 1 {
+				args = append(args, "-mode", mode)
+			}
+		} else {
+			args = append(args, "-w", wordlists[0], "-crawl", "-depth", "2")
 		}
-		cmd = exec.CommandContext(ctx, hh, "-u", base, "-w", wordlist, "-crawl", "-depth", "2", "-json", out+".json",
-			"-no-banner", "-no-progress", "-no-color")
+		cmd = exec.CommandContext(ctx, hh, args...)
 	default:
 		return nil, nil, fmt.Errorf("unknown tool %q", tool)
 	}

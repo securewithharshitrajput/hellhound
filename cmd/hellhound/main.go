@@ -42,6 +42,21 @@ func (h headerFlag) String() string {
 	return fmt.Sprintf("%d header(s)", len(h))
 }
 
+// wordlistFlag lets -w be repeated. One file is the normal case; several
+// files feed the numbered placeholders (FUZZ, FUZZ2, …) of a FUZZ template
+// in clusterbomb or pitchfork mode, as ffuf does.
+type wordlistFlag []string
+
+func (w *wordlistFlag) String() string { return strings.Join(*w, ",") }
+
+func (w *wordlistFlag) Set(v string) error {
+	if strings.TrimSpace(v) == "" {
+		return fmt.Errorf("wordlist path must not be empty")
+	}
+	*w = append(*w, v)
+	return nil
+}
+
 func (h headerFlag) Set(v string) error {
 	k, val, ok := strings.Cut(v, ":")
 	if !ok {
@@ -63,9 +78,9 @@ var errw io.Writer = os.Stderr
 
 func main() {
 	headers := headerFlag{}
+	wordlists := wordlistFlag{}
 	var (
 		target       = flag.String("u", "", "target base URL, e.g. http://localhost:8080")
-		wordlistPath = flag.String("w", "", "wordlist file (one word per line); merged with hellhound's built-in seed + target-derived words")
 		concurrency  = flag.Int("c", 40, "concurrent requests")
 		depth        = flag.Int("depth", 2, "max recursion depth")
 		calibN       = flag.Int("calibrate", 6, "calibration probes per directory")
@@ -116,6 +131,8 @@ func main() {
 	flag.String("config", "", "config file with one \"name = value\" per line (any flag); the command line overrides it")
 	flag.String("profile", "", "preset of defaults: quick, deep or gentle; a config file and the command line override it")
 	flag.Var(headers, "H", `custom header, repeatable, format "Name: value" (e.g. -H "Authorization: Bearer xyz")`)
+	flag.Var(&wordlists, "w", "wordlist file (one word per line), repeatable; in FUZZ mode each -w feeds one placeholder (FUZZ, FUZZ2, …), in discovery mode the files are merged with the built-in seed + target-derived words")
+	wordlistMode := flag.String("mode", "", "FUZZ mode with several -w files: clusterbomb (every combination, default) or pitchfork (lists walked in lockstep)")
 	args, argErr := expandArgs(flag.CommandLine, os.Args[1:])
 	if argErr != nil {
 		fmt.Fprintf(errw, "hellhound: %v\n", argErr)
@@ -245,9 +262,38 @@ func main() {
 	// Input and output files are checked before anything is sent: a typo in
 	// -w must not silently fall back to the built-in list, and an
 	// unwritable report path must not be discovered after the scan.
-	userWords, err := readListFile("-w", *wordlistPath)
-	if err != nil && *wordlistPath != "" && os.IsNotExist(errUnwrapPath(*wordlistPath)) && strings.Contains(strings.ToLower(*wordlistPath), "seclists") {
-		err = fmt.Errorf("%v\n  SecLists is not installed at that path. Get it with:\n    git clone --depth 1 https://github.com/danielmiessler/SecLists ~/SecLists\n  then use e.g. -w ~/SecLists/Discovery/Web-Content/raft-medium-directories.txt", err)
+	var wordLists [][]string
+	var userWords []string
+	for _, p := range wordlists {
+		l, lerr := readListFile("-w", p)
+		if lerr != nil && os.IsNotExist(errUnwrapPath(p)) && strings.Contains(strings.ToLower(p), "seclists") {
+			lerr = fmt.Errorf("%v\n  SecLists is not installed at that path. Get it with:\n    git clone --depth 1 https://github.com/danielmiessler/SecLists ~/SecLists\n  then use e.g. -w ~/SecLists/Discovery/Web-Content/raft-medium-directories.txt", lerr)
+		}
+		if lerr != nil {
+			err = lerr
+			break
+		}
+		wordLists = append(wordLists, l)
+		userWords = wordlist.Merge(userWords, l)
+	}
+	// In FUZZ mode every -w is one placeholder's wordlist, so the number of
+	// files must match the placeholders the template uses. Catch the mismatch
+	// here, before a scan starts, rather than silently fuzzing only some.
+	if err == nil && kwMode {
+		if *wordlistMode == "" {
+			*wordlistMode = "clusterbomb"
+		}
+		slots := kwTmpl.KeywordSlots()
+		switch {
+		case *wordlistMode != "clusterbomb" && *wordlistMode != "pitchfork":
+			err = fmt.Errorf("-mode %q is not recognised (use clusterbomb or pitchfork)", *wordlistMode)
+		case len(wordLists) == 0:
+			err = fmt.Errorf("FUZZ mode needs a wordlist (-w file)")
+		case len(wordLists) != slots:
+			err = fmt.Errorf("the request template uses %d placeholder(s) but %d wordlist(s) were given; supply one -w per placeholder, FUZZ then FUZZ2, …", slots, len(wordLists))
+		}
+	} else if err == nil && !kwMode && *wordlistMode != "" {
+		err = fmt.Errorf("-mode is only for FUZZ mode (put FUZZ in -u, -H or -d where the words go)")
 	}
 	if err == nil && *vhostFile != "" {
 		_, err = readListFile("-vhosts", *vhostFile)
@@ -395,7 +441,7 @@ func main() {
 	defer cancelScan()
 
 	if kwMode {
-		os.Exit(runKeywordMode(ctx, eng, kwTmpl, userWords, discover.Options{
+		os.Exit(runKeywordMode(ctx, eng, kwTmpl, wordLists, *wordlistMode, discover.Options{
 			CalibrationN: *calibN, MatchCodes: mcSet, FilterCodes: fcSet, FilterSizes: fsSet,
 			FilterWords: fwSet, FilterLines: flSet, FilterRegex: frRe, MatchRegex: mrRe,
 			OnProgress: prog.Update,

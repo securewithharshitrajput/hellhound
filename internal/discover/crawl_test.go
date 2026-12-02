@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -200,5 +201,56 @@ func TestWordsFromCrawl(t *testing.T) {
 		if g == "app.js" {
 			t.Errorf("file-like segment app.js should have been skipped")
 		}
+	}
+}
+
+// A GET search form should be submitted with its default values so the crawl
+// reaches the result page (and whatever it links to). A POST form must never
+// be submitted.
+func TestCrawlSubmitsGETFormNotPOST(t *testing.T) {
+	var posts atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.Write([]byte(`<html><body>
+			<form action="/search" method="get"><input name="q" value="widgets"></form>
+			<form action="/login" method="post"><input name="user"><input type="password" name="pass"></form>
+		</body></html>`))
+	})
+	mux.HandleFunc("/search", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		if r.URL.Query().Get("q") == "widgets" {
+			w.Write([]byte(`<a href="/products/sku-9f8e7d6c">top result</a>`))
+			return
+		}
+		w.Write([]byte(`no results`))
+	})
+	mux.HandleFunc("/products/sku-9f8e7d6c", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.Write([]byte(`the widget product page`))
+	})
+	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			posts.Add(1)
+		}
+		w.Header().Set("Content-Type", "text/html")
+		w.Write([]byte(`login`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	results := Crawl(context.Background(), testEngine(), srv.URL, 3, 100)
+	got := map[string]bool{}
+	for _, r := range results {
+		got[r.URL] = true
+	}
+	if !got[srv.URL+"/search?q=widgets"] {
+		t.Errorf("GET form was not submitted with its default value; results: %v", got)
+	}
+	if !got[srv.URL+"/products/sku-9f8e7d6c"] {
+		t.Errorf("result page linked from the submitted form was not crawled; results: %v", got)
+	}
+	if n := posts.Load(); n != 0 {
+		t.Errorf("POST form was submitted %d time(s), want 0", n)
 	}
 }
