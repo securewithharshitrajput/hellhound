@@ -78,6 +78,9 @@ func ScanExposedCopies(ctx context.Context, eng *engine.Engine, baseURL string, 
 			!strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "html") {
 			continue
 		}
+		if _, listing := DetectDirListing(resp.Body); listing {
+			continue // a file listing is reported as dir-listing, not as a site copy
+		}
 		title := pageTitle(resp.Body)
 		f := SecurityFinding{Type: "exposed-copy", URL: urls[i]}
 		if title != "" && title == homeTitle {

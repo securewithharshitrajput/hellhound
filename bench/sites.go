@@ -293,7 +293,7 @@ func buildSites() []*site {
 	limited, resetLimiter := limitedHandler()
 	return []*site{
 		{Name: "classic", About: "hard 404s, real directories, leaked files, test copy", Port: 8901, Truth: classicTruth,
-			Neutral: []string{"/"}, Security: []string{"sensitive-file", "dir-listing", "exposed-copy", "login-form"}, handler: classicHandler()},
+			Neutral: []string{"/"}, Security: []string{"sensitive-file", "dir-listing", "exposed-copy", "insecure-form"}, handler: classicHandler()},
 		{Name: "soft-404", About: "every unknown path is a 200 page that changes size every time", Port: 8902, Truth: shopTruth,
 			Neutral: []string{"/"}, handler: shopHandler()},
 		{Name: "spa", About: "single-page app: catch-all shell, endpoints only in JS/robots/sitemap/headers", Port: 8903, Truth: spaTruth,

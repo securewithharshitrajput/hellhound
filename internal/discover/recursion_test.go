@@ -224,3 +224,21 @@ func TestListedDirectoryIsReadNotFuzzed(t *testing.T) {
 		t.Errorf("%d requests inside /backup/ — the listed folder was fuzzed instead of read", n)
 	}
 }
+
+func TestListingIsNotAlsoAnExposedCopy(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			page(w, 200, "<h1>Acme</h1><p>welcome to the acme company website, have a look around</p>")
+		case "/backup/":
+			page(w, 200, `<h1>Index of /backup</h1><a href="db.sql">db.sql</a> <a href="site.tar.gz">site.tar.gz</a>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	f := ScanExposedCopies(context.Background(), testEngine(), srv.URL, []Result{{URL: srv.URL + "/backup", Status: 301, RedirectTo: "/backup/"}})
+	if len(f) != 0 {
+		t.Errorf("directory listing also reported as exposed copy: %+v", f)
+	}
+}

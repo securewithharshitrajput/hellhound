@@ -43,6 +43,24 @@ Pure brute force (ffuf) and pure crawling (katana) both treat every endpoint the
 
 ---
 
+## Benchmark: hellhound vs ffuf vs katana
+
+Measured, not claimed. `go run ./bench` starts five local sites with a known ground truth and runs all three tools against them — same wordlist for every fuzzer (SecLists `common.txt`, 4,751 words), each with the flags its own docs recommend (ffuf `-ac -recursion -recursion-depth 2`, katana `-d 3 -jc -kf all`, hellhound `-crawl -depth 2`). Requests are counted by the sites themselves.
+
+| Site | What makes it hard | ffuf | katana | **hellhound** |
+|---|---|---|---|---|
+| classic | hard 404s, leaked `.env`/`.git`, directory listings, a test copy | 13/13 · 23,766 req · 0.6s | 1/13 | **13/13 · 15,189 req · 0.3s** |
+| soft-404 | every unknown path is a 200 page whose size changes every time | 7/7 · **3,630 false positives** | 1/7 | **7/7 · 0 false positives** |
+| spa | catch-all app shell; endpoints only in JS, `robots.txt`, sitemap, headers | 4/11 | 5/11 | **11/11** |
+| rate-limited | the classic site behind a 40 req/s limit answering 429 | 3/13 | 1/13 | **13/13** (7 min — the limit allows no faster) |
+| api-params | `/api/user?id=FUZZ`; misses are 200 JSON with a random id and timestamp | 4/4 | — | 4/4 (tie) |
+
+On the classic site hellhound also classifies what it found — 5 sensitive files, 2 directory listings, the exposed site copy and a password form posting over HTTP. ffuf and katana report URLs only.
+
+Raw speed, plain 404 server, 30,000 words, no recursion: hellhound ≈ 90,000 req/s, ffuf ≈ 47,000 req/s.
+
+Where they are still ahead: ffuf's multi-wordlist modes (clusterbomb/pitchfork), replay proxy and interactive mode; katana's browser that clicks through pages and fills forms, authenticated crawling and subdomain scope. On the soft-404 site hellhound takes 4.5s to ffuf's 0.3s — the cost of actually filtering.
+
 ## How calibration actually works
 
 Before Hellhound ever fuzzes a directory, it sends a handful of requests for paths that are almost certainly fake — then fingerprints the response (status code + a SimHash of the body, with the requested path itself redacted so an echoed-back "not found: /your-guess" page doesn't look unique every time). Every real candidate gets compared against that learned baseline. Only genuine deviations get reported.
@@ -74,10 +92,10 @@ flowchart LR
 ## Install
 
 ```bash
-go install github.com/securewithharshitrajput/hellhound/cmd/hellhound@v0.12.0
+go install github.com/securewithharshitrajput/hellhound/cmd/hellhound@v0.12.1
 ```
 
-(Pin to a tagged version like `@v0.12.0` rather than `@latest` — Go's module proxy caches version lookups, and `@latest` against an untagged commit can serve a stale result until the proxy's cache naturally refreshes. A tagged release doesn't have that problem.)
+(Pin to a tagged version like `@v0.12.1` rather than `@latest` — Go's module proxy caches version lookups, and `@latest` against an untagged commit can serve a stale result until the proxy's cache naturally refreshes. A tagged release doesn't have that problem.)
 
 This drops a `hellhound` binary into `$(go env GOBIN)` (usually `~/go/bin`) — the same place `ffuf`/`katana` live. Make sure that's on your `PATH` and you're done:
 
