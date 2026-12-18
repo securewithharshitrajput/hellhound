@@ -357,7 +357,8 @@ func keywordFuzz(ctx context.Context, eng *engine.Engine, t Template, total, slo
 		}
 		v.Reason = fmt.Sprintf("FUZZ=%s — %s", strings.Join(combo, " | "), v.Reason)
 		out = append(out, Result{
-			URL: resp.Req.URL, Status: resp.Status, Length: resp.Length, Words: resp.Words, Lines: resp.Lines,
+			Request: resp.Req,
+			URL:     resp.Req.URL, Status: resp.Status, Length: resp.Length, Words: resp.Words, Lines: resp.Lines,
 			ContentType: resp.Header.Get("Content-Type"), RedirectTo: resp.RedirectTo, Verdict: v,
 			BodyPreview: previewOf(resp.Body, resp.Header.Get("Content-Type")), Headers: captureHeaders(resp.Header),
 			path: "/" + strings.Join(combo, "/"), combo: combo, forced: forced,

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"html"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -118,6 +119,11 @@ type CrawlConfig struct {
 	// the sitemap's pages and robots.txt's paths (katana's -kf). Paths or
 	// absolute URLs; wildcard robots rules are skipped.
 	Seeds []string
+	// Subdomains lets the crawl follow links to the target's subdomains
+	// and to its root domain (www.example.com -> api.example.com,
+	// example.com), like katana's root-domain scope. Off: the start host
+	// only.
+	Subdomains bool
 }
 
 // CrawlStats reports what the crawl deliberately left out.
@@ -147,6 +153,7 @@ func CrawlOpts(ctx context.Context, eng *engine.Engine, target string, cfg Crawl
 	if err != nil || base.Host == "" {
 		return nil, stats
 	}
+	hostOK := crawlHostTest(base, cfg.Subdomains)
 	if maxDepth < 1 {
 		maxDepth = 1
 	}
@@ -172,7 +179,7 @@ func CrawlOpts(ctx context.Context, eng *engine.Engine, target string, cfg Crawl
 		if strings.ContainsAny(raw, "*$") {
 			continue // robots.txt patterns, not pages
 		}
-		abs := resolveInScope(&start, raw, base.Host)
+		abs := resolveIn(&start, raw, hostOK)
 		if abs == nil || maxDepth < 1 {
 			continue
 		}
@@ -323,7 +330,7 @@ func CrawlOpts(ctx context.Context, eng *engine.Engine, target string, cfg Crawl
 				raws = append(raws, headerLinks(resp.Header)...)
 			}
 			for _, raw := range raws {
-				abs := resolveInScope(it.u, raw, base.Host)
+				abs := resolveIn(it.u, raw, hostOK)
 				if abs == nil {
 					continue
 				}
@@ -445,13 +452,19 @@ func isAllDigits(s string) bool {
 // http(s); otherwise nil. Fragments are dropped so "/x" and "/x#section"
 // aren't crawled as two pages.
 func resolveInScope(page *url.URL, raw, host string) *url.URL {
+	return resolveIn(page, raw, func(h string) bool { return h == host })
+}
+
+// resolveIn is resolveInScope with the host test supplied by the caller
+// (the crawl's -subdomains scope).
+func resolveIn(page *url.URL, raw string, hostOK func(string) bool) *url.URL {
 	ref, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
 		return nil
 	}
 	abs := page.ResolveReference(ref)
 	abs.Fragment = ""
-	if abs.Host != host {
+	if !hostOK(abs.Host) {
 		return nil
 	}
 	if len(abs.Path)+len(abs.RawQuery) > maxLinkLen || endsSession(abs.Path) {
@@ -562,4 +575,54 @@ func isParsableHTML(resp engine.Response) bool {
 	}
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	return ct == "" || strings.Contains(ct, "html")
+}
+
+// twoLevelSuffixes are second-level labels under which registrations
+// happen one level deeper (example.co.uk, example.com.au). A small list,
+// not the full public-suffix list: enough for the common cases, and a
+// miss only makes the scope one level narrower, never wider.
+var twoLevelSuffixes = map[string]bool{"co": true, "com": true, "net": true, "org": true, "gov": true, "ac": true, "edu": true, "or": true, "ne": true, "go": true}
+
+// RootDomain returns the registrable domain of a hostname
+// (api.shop.example.co.uk -> example.co.uk). An IP address or a single
+// label is returned unchanged.
+func RootDomain(host string) string {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if net.ParseIP(host) != nil {
+		return host
+	}
+	labels := strings.Split(host, ".")
+	n := len(labels)
+	if n <= 2 {
+		return host
+	}
+	if len(labels[n-1]) == 2 && twoLevelSuffixes[labels[n-2]] {
+		return strings.Join(labels[n-3:], ".")
+	}
+	return strings.Join(labels[n-2:], ".")
+}
+
+// InRootDomain reports whether hostport (port optional) is root or one of
+// its subdomains.
+func InRootDomain(hostport, root string) bool {
+	h := strings.ToLower(hostport)
+	if hh, _, err := net.SplitHostPort(h); err == nil {
+		h = hh
+	}
+	return h == root || strings.HasSuffix(h, "."+root)
+}
+
+// crawlHostTest returns the crawl's host scope: the start host, plus its
+// root domain and subdomains when subdomains is set.
+func crawlHostTest(base *url.URL, subdomains bool) func(string) bool {
+	root := ""
+	if subdomains {
+		root = RootDomain(base.Hostname())
+	}
+	return func(h string) bool {
+		if h == base.Host {
+			return true
+		}
+		return root != "" && InRootDomain(h, root)
+	}
 }

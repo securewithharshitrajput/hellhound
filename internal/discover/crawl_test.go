@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -252,5 +253,40 @@ func TestCrawlSubmitsGETFormNotPOST(t *testing.T) {
 	}
 	if n := posts.Load(); n != 0 {
 		t.Errorf("POST form was submitted %d time(s), want 0", n)
+	}
+}
+
+func TestRootDomain(t *testing.T) {
+	cases := map[string]string{
+		"www.example.com": "example.com", "api.shop.example.co.uk": "example.co.uk", "example.com": "example.com",
+		"localhost": "localhost", "127.0.0.1": "127.0.0.1", "a.b.c.example.io": "example.io", "x.example.com.au": "example.com.au",
+	}
+	for in, want := range cases {
+		if got := RootDomain(in); got != want {
+			t.Errorf("RootDomain(%s) = %s, want %s", in, got, want)
+		}
+	}
+	if !InRootDomain("api.example.com:8443", "example.com") || InRootDomain("evil-example.com", "example.com") || InRootDomain("example.com.evil.net", "example.com") {
+		t.Error("InRootDomain matched the wrong hosts")
+	}
+}
+
+// The crawl's host scope: the start host only, or with Subdomains also its
+// root domain and every subdomain — never a lookalike host.
+func TestCrawlSubdomainScope(t *testing.T) {
+	base, _ := url.Parse("http://www.shop.test/")
+	for _, c := range []struct {
+		sub  bool
+		host string
+		want bool
+	}{
+		{false, "www.shop.test", true}, {false, "api.shop.test", false},
+		{true, "api.shop.test", true}, {true, "shop.test", true}, {true, "a.b.shop.test", true},
+		{true, "evil.test", false}, {true, "shop.test.evil.net", false}, {true, "evilshop.test", false},
+	} {
+		got := resolveIn(base, "http://"+c.host+"/x", crawlHostTest(base, c.sub)) != nil
+		if got != c.want {
+			t.Errorf("subdomains=%v host %s: in scope = %v, want %v", c.sub, c.host, got, c.want)
+		}
 	}
 }

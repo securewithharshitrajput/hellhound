@@ -48,6 +48,8 @@ type JSONReport struct {
 	Forms []discover.Form `json:"forms,omitempty"`
 	// Routes are client-side routes defined in the site's JavaScript.
 	Routes []string `json:"routes,omitempty"`
+	// Passive are archived URLs (-passive) that still answer on the site.
+	Passive []discover.PassiveLive `json:"passive,omitempty"`
 }
 
 // JSONCrawl is one crawled URL.

@@ -183,3 +183,50 @@ func TestKeywordFuzzMultiPitchfork(t *testing.T) {
 		t.Errorf("hits = %q, want admin/root", got)
 	}
 }
+
+// A blind time-based case: every answer has the same body, but one value
+// makes the server take 400 ms. Calibration alone cannot see it; -mt can.
+func TestMatchTimeFindsSlowAnswer(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("id") == "sleep" {
+			time.Sleep(400 * time.Millisecond)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"ok":true}`)
+	}))
+	defer srv.Close()
+	words := append(numbers(60), "sleep")
+	tmpl := Template{URL: srv.URL + "/api?id=FUZZ"}
+	res, _ := KeywordFuzz(context.Background(), testEngine(), tmpl, words, Options{CalibrationN: 6})
+	if len(res) != 0 {
+		t.Fatalf("without -mt nothing should differ, got %q", hitWords(res))
+	}
+	mt, _ := ParseTimeRule(">250")
+	res, _ = KeywordFuzz(context.Background(), testEngine(), tmpl, words, Options{CalibrationN: 6, MatchTime: mt})
+	if got := hitWords(res); got != "sleep" {
+		t.Errorf("-mt >250 hits = %q, want sleep", got)
+	}
+	ft, _ := ParseTimeRule(">250")
+	res, _ = KeywordFuzz(context.Background(), testEngine(), tmpl, words, Options{CalibrationN: 6, MatchTime: mt, FilterTime: ft})
+	if len(res) != 0 {
+		t.Errorf("-ft should win over -mt, got %q", hitWords(res))
+	}
+}
+
+func TestParseTimeRule(t *testing.T) {
+	r, err := ParseTimeRule(">2000")
+	if err != nil || !r.Greater || r.Limit != 2*time.Second || !r.Matches(3*time.Second) || r.Matches(time.Second) {
+		t.Errorf(">2000: %+v %v", r, err)
+	}
+	if r, _ := ParseTimeRule("<100"); r.Greater || !r.Matches(50*time.Millisecond) {
+		t.Errorf("<100: %+v", r)
+	}
+	for _, bad := range []string{"2000", ">", ">abc", "=5", ">-1"} {
+		if _, err := ParseTimeRule(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	if r, err := ParseTimeRule(""); r != nil || err != nil {
+		t.Error("empty rule should be nil, nil")
+	}
+}

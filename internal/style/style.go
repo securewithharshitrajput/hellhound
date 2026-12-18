@@ -106,8 +106,10 @@ func (p Palette) Section(name string) string {
 		return p.wrap("1;35", tag)
 	case "openapi", "graphql":
 		return p.wrap("1;32", tag)
-	case "vhost":
+	case "vhost", "passive":
 		return p.wrap("1;34", tag)
+	case "routes":
+		return p.wrap("1;33", tag)
 	}
 	return p.wrap("1", tag)
 }

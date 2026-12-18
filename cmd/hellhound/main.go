@@ -76,57 +76,70 @@ func (h headerFlag) Set(v string) error {
 // errw is where the log goes: stderr, coloured by meaning on a terminal.
 var errw io.Writer = os.Stderr
 
+// crawlSubdomains is -subdomains: the crawl and -passive may cover the
+// target's root domain and its subdomains.
+var crawlSubdomains bool
+
 func main() {
 	headers := headerFlag{}
 	wordlists := wordlistFlag{}
 	var (
-		target       = flag.String("u", "", "target base URL, e.g. http://localhost:8080")
-		concurrency  = flag.Int("c", 40, "concurrent requests")
-		depth        = flag.Int("depth", 2, "max recursion depth")
-		calibN       = flag.Int("calibrate", 6, "calibration probes per directory")
-		extStr       = flag.String("ext", "", "comma-separated extensions to try, e.g. .php,.bak,.old")
-		jsonOut      = flag.String("json", "", "write the full clustered JSON report to this path")
-		csvOut       = flag.String("csv", "", "write findings as CSV to this path (one row per finding)")
-		sarifOut     = flag.String("sarif", "", "write findings as SARIF 2.1.0 to this path (for CI / GitHub code scanning)")
-		timeout      = flag.Duration("timeout", 10*time.Second, "per-request timeout")
-		insecure     = flag.Bool("k", false, "skip TLS certificate verification (only for authorized testing of a target with a self-signed/dev cert)")
-		noMine       = flag.Bool("no-mine", false, "skip mining robots.txt/homepage/JS for target-derived wordlist words")
-		maxBodyKB    = flag.Int("maxbody", 512, "max response body size to read, in KB (raise this if a large OpenAPI/GraphQL spec is being truncated)")
-		vhostFile    = flag.String("vhosts", "", "candidate-hostnames file for virtual-host discovery against -u (one hostname per line); runs in addition to content discovery")
-		proxyURL     = flag.String("x", "", "route all requests through this HTTP proxy (e.g. http://127.0.0.1:8080 for Burp/ZAP); HTTPS through Burp usually also needs -k")
-		rate         = flag.Int("rate", 0, "max requests per second across all workers (0 = unlimited); use this to stay under a target's rate-based WAF/bot thresholds")
-		crawl        = flag.Bool("crawl", false, "crawl real <a href> links from the target to find linked pages no wordlist could guess (same-origin, multi-hop)")
-		crawlDepth   = flag.Int("crawl-depth", 3, "max link-following depth when -crawl is set")
-		crawlMax     = flag.Int("crawl-max", 500, "max total pages to fetch when -crawl is set")
-		noBanner     = flag.Bool("no-banner", false, "suppress the startup banner")
-		noSecurity   = flag.Bool("no-security", false, "skip Tier-A security checks (sensitive files, dir listing, dangerous HTTP methods, open-redirect, info-disclosure headers)")
-		noTechMine   = flag.Bool("no-tech", false, "skip tech-stack fingerprinting + tech-specific wordlist injection (WordPress/Django/Rails/Laravel/Spring/etc.)")
-		matchCodes   = flag.String("mc", "", "always report these status codes, even when calibration judged them to be the not-found page (e.g. 401,403 or 500-599)")
-		filterCodes  = flag.String("fc", "", "never report these status codes (e.g. 404,418 or 300-399); wins over -mc")
-		filterSizes  = flag.String("fs", "", "never report responses whose body is exactly this many bytes (e.g. 0,1234)")
-		filterWords  = flag.String("fw", "", "never report responses with exactly this many words (e.g. 12,3000)")
-		filterLines  = flag.String("fl", "", "never report responses with exactly this many lines (e.g. 1,57)")
-		filterRegex  = flag.String("fr", "", "never report responses whose body matches this regular expression (e.g. 'Access denied')")
-		matchRegex   = flag.String("mr", "", "always report responses whose body matches this regular expression, even when calibration judged them to be the not-found page")
-		scopeFile    = flag.String("scope", "", "scope file: hosts/paths the scan may touch and '!' exclusions; enforced on every request (see README)")
-		resumeFile   = flag.String("resume", "", "state file: saved after every completed directory; if it already exists the scan continues from it instead of starting over")
-		noProgress   = flag.Bool("no-progress", false, "do not draw the live progress line (it is only drawn on a terminal anyway)")
-		renderJS     = flag.Bool("render", false, "with -crawl: also render each page in a local headless Chrome/Chromium and follow links that only exist after its JavaScript ran (single-page apps)")
-		renderBin    = flag.String("render-browser", "", "path or name of the Chrome/Chromium binary for -render (default: auto-detect)")
-		showVersion  = flag.Bool("version", false, "print the version and exit")
-		maxTime      = flag.Duration("max-time", 0, "stop discovery (mining, crawl, fuzzing) after this long, e.g. 10m, then run the security checks and report; 0 = no limit")
-		crawlSimilar = flag.Int("crawl-similar", 5, "follow at most this many links per URL pattern (/products/{id}, /blog/{id}...); 0 = unlimited")
-		showAssets   = flag.Bool("show-assets", false, "list every static asset (JS, CSS, fonts, images) found by -crawl instead of one summary line")
-		noThrottle   = flag.Bool("no-auto-throttle", false, "do not slow down automatically when the target starts timing out")
-		noColor      = flag.Bool("no-color", false, "plain output without colours (colour is only ever used on a terminal; NO_COLOR is honoured too)")
-		method       = flag.String("X", "", "HTTP method for FUZZ mode (default GET, or POST when -d is set)")
-		data         = flag.String("d", "", "request body for FUZZ mode, e.g. -d 'user=admin&pass=FUZZ'")
-		rawRequest   = flag.String("request", "", "raw HTTP request file (e.g. saved from Burp) with FUZZ where the words go; method, headers, cookies and body are replayed as written")
-		requestProto = flag.String("request-proto", "https", "protocol for -request: https or http")
-		targetList   = flag.String("l", "", "file with one target per line (\"-\" for stdin; piping targets into hellhound works too); each target is scanned in turn with the same options, report files get a per-target suffix")
-		jsonlOut     = flag.Bool("jsonl", false, "print results to stdout as JSON lines — one object per finding, crawled URL, form, security finding and API route — for piping into other tools")
-		silent       = flag.Bool("silent", false, "print only result URLs to stdout, one per line (with -jsonl: only JSON lines); no banner, log or summary — for pipelines")
-		showKnown    = flag.Bool("show-known", false, "also list pages the site already publishes (sitemap, crawled links, homepage assets); by default only discoveries are listed")
+		target         = flag.String("u", "", "target base URL, e.g. http://localhost:8080")
+		concurrency    = flag.Int("c", 40, "concurrent requests")
+		depth          = flag.Int("depth", 2, "max recursion depth")
+		calibN         = flag.Int("calibrate", 6, "calibration probes per directory")
+		extStr         = flag.String("ext", "", "comma-separated extensions to try, e.g. .php,.bak,.old")
+		jsonOut        = flag.String("json", "", "write the full clustered JSON report to this path")
+		csvOut         = flag.String("csv", "", "write findings as CSV to this path (one row per finding)")
+		sarifOut       = flag.String("sarif", "", "write findings as SARIF 2.1.0 to this path (for CI / GitHub code scanning)")
+		timeout        = flag.Duration("timeout", 10*time.Second, "per-request timeout")
+		insecure       = flag.Bool("k", false, "skip TLS certificate verification (only for authorized testing of a target with a self-signed/dev cert)")
+		noMine         = flag.Bool("no-mine", false, "skip mining robots.txt/homepage/JS for target-derived wordlist words")
+		maxBodyKB      = flag.Int("maxbody", 512, "max response body size to read, in KB (raise this if a large OpenAPI/GraphQL spec is being truncated)")
+		vhostFile      = flag.String("vhosts", "", "candidate-hostnames file for virtual-host discovery against -u (one hostname per line); runs in addition to content discovery")
+		proxyURL       = flag.String("x", "", "route all requests through this HTTP proxy (e.g. http://127.0.0.1:8080 for Burp/ZAP); HTTPS through Burp usually also needs -k")
+		rate           = flag.Int("rate", 0, "max requests per second across all workers (0 = unlimited); use this to stay under a target's rate-based WAF/bot thresholds")
+		crawl          = flag.Bool("crawl", false, "crawl real <a href> links from the target to find linked pages no wordlist could guess (same-origin, multi-hop)")
+		crawlDepth     = flag.Int("crawl-depth", 3, "max link-following depth when -crawl is set")
+		crawlMax       = flag.Int("crawl-max", 500, "max total pages to fetch when -crawl is set")
+		noBanner       = flag.Bool("no-banner", false, "suppress the startup banner")
+		noSecurity     = flag.Bool("no-security", false, "skip Tier-A security checks (sensitive files, dir listing, dangerous HTTP methods, open-redirect, info-disclosure headers)")
+		noTechMine     = flag.Bool("no-tech", false, "skip tech-stack fingerprinting + tech-specific wordlist injection (WordPress/Django/Rails/Laravel/Spring/etc.)")
+		matchCodes     = flag.String("mc", "", "always report these status codes, even when calibration judged them to be the not-found page (e.g. 401,403 or 500-599)")
+		filterCodes    = flag.String("fc", "", "never report these status codes (e.g. 404,418 or 300-399); wins over -mc")
+		filterSizes    = flag.String("fs", "", "never report responses whose body is exactly this many bytes (e.g. 0,1234)")
+		filterWords    = flag.String("fw", "", "never report responses with exactly this many words (e.g. 12,3000)")
+		filterLines    = flag.String("fl", "", "never report responses with exactly this many lines (e.g. 1,57)")
+		filterRegex    = flag.String("fr", "", "never report responses whose body matches this regular expression (e.g. 'Access denied')")
+		matchRegex     = flag.String("mr", "", "always report responses whose body matches this regular expression, even when calibration judged them to be the not-found page")
+		filterTime     = flag.String("ft", "", "never report responses whose time matches, in milliseconds: \">2000\" or \"<100\"")
+		matchTime      = flag.String("mt", "", "always report responses whose time matches, in milliseconds: \">2000\" (slow answers to a guessed value are how blind time-based bugs show)")
+		delay          = flag.String("p", "", "pause before every request, in seconds: \"0.5\" or a random range \"0.5-2\"")
+		scopeFile      = flag.String("scope", "", "scope file: hosts/paths the scan may touch and '!' exclusions; enforced on every request (see README)")
+		resumeFile     = flag.String("resume", "", "state file: saved after every completed directory; if it already exists the scan continues from it instead of starting over")
+		noProgress     = flag.Bool("no-progress", false, "do not draw the live progress line (it is only drawn on a terminal anyway)")
+		renderJS       = flag.Bool("render", false, "with -crawl: also render each page in a local headless Chrome/Chromium and follow links that only exist after its JavaScript ran (single-page apps)")
+		renderBin      = flag.String("render-browser", "", "path or name of the Chrome/Chromium binary for -render (default: auto-detect)")
+		showVersion    = flag.Bool("version", false, "print the version and exit")
+		maxTime        = flag.Duration("max-time", 0, "stop discovery (mining, crawl, fuzzing) after this long, e.g. 10m, then run the security checks and report; 0 = no limit")
+		crawlSimilar   = flag.Int("crawl-similar", 5, "follow at most this many links per URL pattern (/products/{id}, /blog/{id}...); 0 = unlimited")
+		showAssets     = flag.Bool("show-assets", false, "list every static asset (JS, CSS, fonts, images) found by -crawl instead of one summary line")
+		noThrottle     = flag.Bool("no-auto-throttle", false, "do not slow down automatically when the target starts timing out")
+		noColor        = flag.Bool("no-color", false, "plain output without colours (colour is only ever used on a terminal; NO_COLOR is honoured too)")
+		method         = flag.String("X", "", "HTTP method for FUZZ mode (default GET, or POST when -d is set)")
+		data           = flag.String("d", "", "request body for FUZZ mode, e.g. -d 'user=admin&pass=FUZZ'")
+		rawRequest     = flag.String("request", "", "raw HTTP request file (e.g. saved from Burp) with FUZZ where the words go; method, headers, cookies and body are replayed as written")
+		requestProto   = flag.String("request-proto", "https", "protocol for -request: https or http")
+		passive        = flag.Bool("passive", false, "also collect the URLs public archives recorded for this host (Wayback Machine, Common Crawl, AlienVault OTX) and check which still answer — sends the hostname to those services")
+		passiveSources = flag.String("passive-sources", "wayback,commoncrawl,otx", "archives to query with -passive")
+		passiveMax     = flag.Int("passive-max", 2000, "most archived URLs to check on the live site with -passive (similar URLs are capped by -crawl-similar first)")
+		replayProxy    = flag.String("replay-proxy", "", "send every hit once more through this proxy (e.g. http://127.0.0.1:8080 for Burp), so its history holds only what matters")
+		session        = flag.Bool("session", false, "keep the cookies the site sets and send them back, like a browser (for sites that need a session or anti-bot cookie from the first visit)")
+		subdomains     = flag.Bool("subdomains", false, "let the crawl (and -passive) follow the target's subdomains and root domain (www.example.com -> api.example.com); fuzzing stays on -u")
+		targetList     = flag.String("l", "", "file with one target per line (\"-\" for stdin; piping targets into hellhound works too); each target is scanned in turn with the same options, report files get a per-target suffix")
+		jsonlOut       = flag.Bool("jsonl", false, "print results to stdout as JSON lines — one object per finding, crawled URL, form, security finding and API route — for piping into other tools")
+		silent         = flag.Bool("silent", false, "print only result URLs to stdout, one per line (with -jsonl: only JSON lines); no banner, log or summary — for pipelines")
+		showKnown      = flag.Bool("show-known", false, "also list pages the site already publishes (sitemap, crawled links, homepage assets); by default only discoveries are listed")
 	)
 	flag.String("config", "", "config file with one \"name = value\" per line (any flag); the command line overrides it")
 	flag.String("profile", "", "preset of defaults: quick, deep or gentle; a config file and the command line override it")
@@ -328,6 +341,23 @@ func main() {
 			err = fmt.Errorf("-mr: invalid regular expression: %v", err)
 		}
 	}
+	var ftRule, mtRule *discover.TimeRule
+	if err == nil {
+		if ftRule, err = discover.ParseTimeRule(*filterTime); err != nil {
+			err = fmt.Errorf("-ft: %v", err)
+		}
+	}
+	if err == nil {
+		if mtRule, err = discover.ParseTimeRule(*matchTime); err != nil {
+			err = fmt.Errorf("-mt: %v", err)
+		}
+	}
+	var delayMin, delayMax time.Duration
+	if err == nil && *delay != "" {
+		if delayMin, delayMax, err = parseDelay(*delay); err != nil {
+			err = fmt.Errorf("-p: %v", err)
+		}
+	}
 	var sc *scope.Scope
 	if err == nil && *scopeFile != "" {
 		sc, err = loadScope(*scopeFile, baseURL)
@@ -365,11 +395,19 @@ func main() {
 	cfg.MaxBodyBytes = int64(*maxBodyKB) * 1024
 	cfg.ProxyURL = *proxyURL
 	cfg.RatePerSec = *rate
+	cfg.Session = *session
+	cfg.DelayMin, cfg.DelayMax = delayMin, delayMax
+	crawlSubdomains = *subdomains
 	// Every request passes this guard. Even without a scope file the scan
 	// is confined to the target's own host and port: nothing a page links
 	// to, redirects to or lists in a sitemap can pull requests elsewhere.
 	targetHost := hostOf(baseURL)
 	sameHost := func(rawURL string) bool { return hostOf(rawURL) == targetHost }
+	if *subdomains && !kwMode {
+		root := discover.RootDomain(strings.Split(targetHost, ":")[0])
+		sameHost = func(rawURL string) bool { return discover.InRootDomain(hostOf(rawURL), root) }
+		fmt.Fprintf(errw, "hellhound: -subdomains: the crawl may follow %s and all its subdomains (keep -scope tight on shared domains)\n", root)
+	}
 	if kwMode && strings.Contains(strings.ToLower(targetHost), "fuzz") {
 		sameHost = keywordHostMatcher(targetHost)
 	}
@@ -443,12 +481,14 @@ func main() {
 	if kwMode {
 		os.Exit(runKeywordMode(ctx, eng, kwTmpl, wordLists, *wordlistMode, discover.Options{
 			CalibrationN: *calibN, MatchCodes: mcSet, FilterCodes: fcSet, FilterSizes: fsSet,
-			FilterWords: fwSet, FilterLines: flSet, FilterRegex: frRe, MatchRegex: mrRe,
+			FilterWords: fwSet, FilterLines: flSet, FilterRegex: frRe, MatchRegex: mrRe, FilterTime: ftRule, MatchTime: mtRule,
 			OnProgress: prog.Update,
 			OnWarning: func(_ string, err error) {
 				prog.Println("hellhound: warning: %s", report.Clean(err.Error()))
 			},
-		}, *target, em, prog, *jsonOut, *csvOut, *sarifOut))
+		}, *target, em, prog, *jsonOut, *csvOut, *sarifOut, func(rs []discover.Result) {
+			replayHits(ctx, cfg, *replayProxy, rs, nil, nil)
+		}))
 	}
 
 	// Fail fast on an unreachable target. Without this every phase runs
@@ -545,8 +585,31 @@ func main() {
 	if state != nil {
 		crawlResults = state.Crawl
 	}
+	// Archived URLs (-passive): checked on the live site before the crawl,
+	// so the ones still answering become crawl seeds and fuzz words.
+	var passiveLive []discover.PassiveLive
+	if scanCtx.Err() == nil && *passive && state == nil {
+		passiveLive = runPassive(scanCtx, eng, baseURL, *passiveSources, *passiveMax, *crawlSimilar, *proxyURL, em)
+		pr := make([]discover.CrawlResult, len(passiveLive))
+		for i, p := range passiveLive {
+			pr[i] = discover.CrawlResult{URL: p.URL, Status: p.Status}
+		}
+		if pw := discover.WordsFromCrawl(pr); len(pw) > 0 {
+			before := len(words)
+			prev := words
+			words = wordlist.Merge(words, pw)
+			markExpected(prev, words)
+			if added := len(words) - before; added > 0 {
+				fmt.Fprintf(errw, "hellhound: archived URLs contributed %d new fuzz word(s)\n", added)
+			}
+		}
+	}
+
 	if scanCtx.Err() == nil && *crawl {
 		seeds := append(append([]string(nil), ms.SitemapPaths...), ms.RobotsPaths...)
+		for _, p := range passiveLive {
+			seeds = append(seeds, p.URL)
+		}
 		var cs discover.CrawlStats
 		crawlResults, cs = runCrawl(scanCtx, eng, baseURL, *crawlDepth, *crawlMax, *crawlSimilar, *showAssets, renderer, seeds, em)
 		crawlForms, crawlRoutes = cs.Forms, cs.Routes
@@ -603,6 +666,8 @@ func main() {
 		FilterWords:  fwSet,
 		FilterLines:  flSet,
 		FilterRegex:  frRe,
+		FilterTime:   ftRule,
+		MatchTime:    mtRule,
 		MatchRegex:   mrRe,
 		Expected:     expected,
 		Home:         discover.SnapshotHome(pre[0]),
@@ -688,6 +753,7 @@ func main() {
 	rep := report.Build(*target, listed)
 	rep.AddKnown(hiddenKnown)
 	rep.AddCrawl(crawlResults, crawlForms)
+	rep.Passive = passiveLive
 	rep.Routes = crawlRoutes
 
 	// Tier-A security phases. Each one is independent and skippable; the
@@ -719,6 +785,8 @@ func main() {
 	if ctx.Err() == nil && *vhostFile != "" {
 		runVHostScan(ctx, eng, baseURL, *vhostFile, *calibN, em)
 	}
+
+	replayHits(ctx, cfg, *replayProxy, results, crawlResults, passiveLive)
 
 	writeOutput("JSON", *jsonOut, rep, report.WriteJSON)
 	writeOutput("CSV", *csvOut, rep, report.WriteCSV)
@@ -1122,7 +1190,7 @@ func runCrawl(ctx context.Context, eng *engine.Engine, baseURL string, depth, ma
 	fmt.Fprintf(errw, "\nhellhound: crawling %s for linked pages (max depth %d, max %d pages)...\n", baseURL, depth, maxPages)
 	renderErrs := 0
 	results, stats := discover.CrawlOpts(ctx, eng, baseURL, discover.CrawlConfig{
-		MaxDepth: depth, MaxPages: maxPages, Render: render, MaxSimilar: maxSimilar, Seeds: seeds,
+		MaxDepth: depth, MaxPages: maxPages, Render: render, MaxSimilar: maxSimilar, Seeds: seeds, Subdomains: crawlSubdomains,
 		OnRenderError: func(pageURL string, err error) {
 			if renderErrs++; renderErrs <= 3 {
 				fmt.Fprintf(errw, "hellhound: warning: could not render %s: %s\n", report.Clean(pageURL), report.Clean(err.Error()))
@@ -1361,4 +1429,23 @@ func newRenderer(browser, proxy string, insecure bool, timeout time.Duration, ha
 	}
 	c := &render.Chrome{Path: path, Timeout: timeout + 20*time.Second, Proxy: proxy, Insecure: insecure, UserAgent: "hellhound/" + banner.Version + " (+authorized-testing; headless)"}
 	return c.DOM, nil
+}
+
+// parseDelay reads -p: seconds, "0.5", or a range "0.5-2".
+func parseDelay(s string) (time.Duration, time.Duration, error) {
+	lo, hi, isRange := strings.Cut(strings.TrimSpace(s), "-")
+	if !isRange {
+		hi = lo
+	}
+	var a, b float64
+	if _, err := fmt.Sscanf(strings.TrimSpace(lo), "%g", &a); err != nil {
+		return 0, 0, fmt.Errorf("want seconds like 0.5 or 0.5-2 (got %q)", s)
+	}
+	if _, err := fmt.Sscanf(strings.TrimSpace(hi), "%g", &b); err != nil {
+		return 0, 0, fmt.Errorf("want seconds like 0.5 or 0.5-2 (got %q)", s)
+	}
+	if a < 0 || b < a || b > 600 {
+		return 0, 0, fmt.Errorf("want 0 <= min <= max <= 600 seconds (got %q)", s)
+	}
+	return time.Duration(a * float64(time.Second)), time.Duration(b * float64(time.Second)), nil
 }

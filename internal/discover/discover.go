@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/securewithharshitrajput/hellhound/internal/analyze"
 	"github.com/securewithharshitrajput/hellhound/internal/engine"
@@ -49,6 +50,12 @@ type Options struct {
 	FilterLines map[int]bool
 	FilterRegex *regexp.Regexp
 	MatchRegex  *regexp.Regexp
+	// FilterTime / MatchTime compare the response time (ffuf's -ft/-mt):
+	// ">2000" means slower than 2s. Slow answers to a guessed value are how
+	// blind time-based bugs show; MatchTime reports them even when the body
+	// looks like a miss.
+	FilterTime *TimeRule
+	MatchTime  *TimeRule
 
 	// Expected lists wordlist entries taken from the target itself (its
 	// sitemap, robots.txt, crawled links). They are SUPPOSED to exist, so
@@ -92,6 +99,11 @@ type Checkpoint struct {
 
 // Result is one classified discovery result, ready for reporting.
 type Result struct {
+	// Request is exactly what was sent (method, headers, body), so a hit
+	// can be replayed through a proxy (-replay-proxy) as it was found. Not
+	// saved in resume state.
+	Request engine.Request `json:"-"`
+
 	URL         string
 	Status      int
 	Length      int
@@ -314,6 +326,14 @@ func (d *Discoverer) judgeRaw(dir, path string, resp engine.Response) (v analyze
 		v.Interesting, v.Reason = false, "body hidden by -fr"
 		return v, false
 	}
+	if d.opts.FilterTime.Matches(resp.Duration) {
+		v.Interesting, v.Reason = false, fmt.Sprintf("response time %s hidden by -ft", resp.Duration.Round(time.Millisecond))
+		return v, false
+	}
+	if !v.Interesting && resp.Err == nil && d.opts.MatchTime.Matches(resp.Duration) {
+		v.Interesting, v.Reason = true, fmt.Sprintf("response took %s, matching -mt (calibration: %s)", resp.Duration.Round(time.Millisecond), v.Reason)
+		return v, true
+	}
 	if !v.Interesting && d.opts.MatchCodes[resp.Status] {
 		v.Interesting, v.Reason = true, fmt.Sprintf("status %d shown because of -mc (calibration: %s)", resp.Status, v.Reason)
 		return v, true
@@ -522,6 +542,7 @@ func (d *Discoverer) fuzz(ctx context.Context, dir string, depth int, words []st
 			v.Reason = describeHit(path, resp.Status, resp.Header.Get("Content-Type"), resp.Length, resp.RedirectTo)
 		}
 		results = append(results, Result{
+			Request:     resp.Req,
 			URL:         resp.Req.URL,
 			Status:      resp.Status,
 			Length:      resp.Length,
@@ -1225,7 +1246,8 @@ func (d *Discoverer) readListing(ctx context.Context, dir string, depth int) ([]
 		path, _ := r.Req.Meta.(string)
 		ct := r.Header.Get("Content-Type")
 		out = append(out, Result{
-			URL: r.Req.URL, Status: r.Status, Length: r.Length, Words: r.Words, Lines: r.Lines, Depth: depth,
+			Request: r.Req,
+			URL:     r.Req.URL, Status: r.Status, Length: r.Length, Words: r.Words, Lines: r.Lines, Depth: depth,
 			ContentType: ct, RedirectTo: r.RedirectTo,
 			Verdict:     analyze.Verdict{Interesting: true, Reason: "listed in the directory index — " + describeHit(path, r.Status, ct, r.Length, r.RedirectTo), ClusterKey: analyze.ShapeKey(path, r.Body)},
 			BodyPreview: previewOf(r.Body, ct), Headers: captureHeaders(r.Header), path: path,
@@ -1233,4 +1255,38 @@ func (d *Discoverer) readListing(ctx context.Context, dir string, depth int) ([]
 	}
 	d.opts.OnWarning(dir, fmt.Errorf("this directory lists its own files (%d entries) — read them from the listing instead of guessing; wordlist pass skipped", len(reqs)))
 	return out, true
+}
+
+// TimeRule is a response-time comparison: ">500" (slower than 500 ms) or
+// "<100" (faster than 100 ms).
+type TimeRule struct {
+	Greater bool
+	Limit   time.Duration
+}
+
+// ParseTimeRule reads ">500" or "<100" (milliseconds). Empty gives nil.
+func ParseTimeRule(s string) (*TimeRule, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, nil
+	}
+	if len(s) < 2 || (s[0] != '>' && s[0] != '<') {
+		return nil, fmt.Errorf("want >N or <N in milliseconds, e.g. \">2000\" (got %q)", s)
+	}
+	var ms int
+	if _, err := fmt.Sscanf(strings.TrimSpace(s[1:]), "%d", &ms); err != nil || ms < 0 {
+		return nil, fmt.Errorf("want >N or <N in milliseconds, e.g. \">2000\" (got %q)", s)
+	}
+	return &TimeRule{Greater: s[0] == '>', Limit: time.Duration(ms) * time.Millisecond}, nil
+}
+
+// Matches reports whether d satisfies the rule (false for a nil rule).
+func (t *TimeRule) Matches(d time.Duration) bool {
+	if t == nil {
+		return false
+	}
+	if t.Greater {
+		return d > t.Limit
+	}
+	return d < t.Limit
 }

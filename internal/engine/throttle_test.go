@@ -157,3 +157,44 @@ func TestPostBodyIsSentOnce(t *testing.T) {
 		t.Errorf("POST: status %d err %v after %s", r.Status, r.Err, time.Since(start))
 	}
 }
+
+// With Session on, a cookie set on the first answer is sent back on the
+// next request; without it, it is not.
+func TestSessionKeepsCookies(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if c, err := r.Cookie("gate"); err == nil && c.Value == "ok" {
+			w.WriteHeader(200)
+			return
+		}
+		http.SetCookie(w, &http.Cookie{Name: "gate", Value: "ok", Path: "/"})
+		w.WriteHeader(403)
+	}))
+	defer srv.Close()
+	for _, session := range []bool{false, true} {
+		cfg := DefaultConfig()
+		cfg.Session = session
+		eng := New(cfg)
+		eng.Do(context.Background(), Request{Method: "GET", URL: srv.URL + "/"})
+		second := eng.Do(context.Background(), Request{Method: "GET", URL: srv.URL + "/page"})
+		if want := map[bool]int{false: 403, true: 200}[session]; second.Status != want {
+			t.Errorf("session=%v: second request got %d, want %d", session, second.Status, want)
+		}
+	}
+}
+
+func TestDelayPausesEachRequest(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) }))
+	defer srv.Close()
+	cfg := DefaultConfig()
+	cfg.Concurrency = 1
+	cfg.DelayMin, cfg.DelayMax = 50*time.Millisecond, 80*time.Millisecond
+	reqs := make([]Request, 4)
+	for i := range reqs {
+		reqs[i] = Request{Method: "GET", URL: srv.URL}
+	}
+	start := time.Now()
+	New(cfg).DoAll(context.Background(), reqs)
+	if el := time.Since(start); el < 200*time.Millisecond || el > 2*time.Second {
+		t.Errorf("4 requests with a 50-80ms delay took %s", el)
+	}
+}

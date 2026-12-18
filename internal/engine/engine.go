@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"strings"
 	"sync"
@@ -162,6 +164,14 @@ type Config struct {
 	// OnRateLimit, if set, is called when 429 answers make the engine
 	// settle on a new request rate (requests/sec).
 	OnRateLimit func(newRatePerSec int)
+	// Session keeps the cookies the target sets (Set-Cookie) and sends them
+	// back, as a browser does: for sites that hand out a session or
+	// anti-bot cookie on the first visit and refuse requests without it.
+	Session bool
+	// DelayMin/DelayMax pause each worker before every request, for a
+	// random time between them (ffuf's -p): a target that bans steady
+	// machine-like traffic sees irregular gaps instead.
+	DelayMin, DelayMax time.Duration
 	// RatePerSec caps the number of requests STARTED per second across all
 	// workers (0 = unlimited, bounded only by Concurrency). A real
 	// requests/sec ceiling, separate from concurrency: it's what keeps a
@@ -276,11 +286,16 @@ func NewErr(cfg Config) (*Engine, error) {
 			tr.Proxy = http.ProxyURL(pu)
 		}
 	}
+	var jar http.CookieJar
+	if cfg.Session {
+		jar, _ = cookiejar.New(nil)
+	}
 	e := &Engine{
 		cfg:       cfg,
 		transport: tr,
 		client: &http.Client{
 			Transport: tr,
+			Jar:       jar,
 			Timeout:   cfg.Timeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				if cfg.FollowRedirect {
@@ -413,6 +428,19 @@ func (e *Engine) do(ctx context.Context, r Request) Response {
 	if e.cfg.Allow != nil && !e.cfg.Allow(r.URL) {
 		e.Blocked.Add(1)
 		return Response{Req: r, Err: ErrOutOfScope}
+	}
+	if e.cfg.DelayMax > 0 {
+		d := e.cfg.DelayMin
+		if span := e.cfg.DelayMax - e.cfg.DelayMin; span > 0 {
+			d += time.Duration(rand.Int63n(int64(span) + 1))
+		}
+		t := time.NewTimer(d)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			return Response{Req: r, Err: ctx.Err()}
+		}
 	}
 	resp := e.once(ctx, r)
 	// A connection that was reset or closed mid-exchange is a transport

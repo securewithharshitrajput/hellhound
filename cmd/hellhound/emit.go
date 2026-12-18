@@ -34,8 +34,11 @@ type emitter struct {
 	seen   map[string]bool // silent mode prints each URL once
 }
 
-func newEmitter(mode, target string) *emitter {
-	return &emitter{mode: mode, target: target, w: bufio.NewWriter(os.Stdout), seen: map[string]bool{}}
+func newEmitter(mode, target string) *emitter { return newEmitterTo(mode, target, os.Stdout) }
+
+// newEmitterTo writes to w instead of stdout (tests).
+func newEmitterTo(mode, target string, w io.Writer) *emitter {
+	return &emitter{mode: mode, target: target, w: bufio.NewWriter(w), seen: map[string]bool{}}
 }
 
 func (e *emitter) text() bool { return e.mode == modeText }

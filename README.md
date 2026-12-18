@@ -46,22 +46,22 @@ Pure brute force (ffuf) and pure crawling (katana) both treat every endpoint the
 
 ## Benchmark: hellhound vs ffuf vs katana
 
-Measured, not claimed. `go run ./bench` starts six local sites with a known ground truth and runs all three tools against them — same wordlist for every fuzzer (SecLists `common.txt`, 4,751 words), each with the flags its own docs recommend (ffuf `-ac -recursion -recursion-depth 2`, katana `-d 3 -jc -kf all`, hellhound `-crawl -depth 2`). Requests are counted by the sites themselves.
+Measured, not claimed. `go run ./bench` starts six local sites with a known ground truth and runs all three tools against them — same wordlist for every fuzzer (SecLists `common.txt`, 4,751 words), each with the flags its own docs recommend (ffuf `-ac -recursion -recursion-depth 2`, katana `-d 3 -jc -kf all`, hellhound `-crawl -depth 2`). Requests are counted by the sites themselves. The figures below are the run saved in [`bench/RESULTS.md`](bench/RESULTS.md); ffuf's calibration uses random probes, so its numbers shift slightly from run to run (e.g. 2–3/13 on rate-limited).
 
 | Site | What makes it hard | ffuf | katana | **hellhound** |
 |---|---|---|---|---|
-| classic | hard 404s, leaked `.env`/`.git`, directory listings, a test copy | 13/13 · 23,766 req · 0.6s | 1/13 | **13/13 · 15,189 req · 0.3s** |
-| soft-404 | every unknown path is a 200 page whose size changes every time | 7/7 · **3,630 false positives** | 1/7 | **7/7 · 0 false positives** |
+| classic | hard 404s, leaked `.env`/`.git`, directory listings, a test copy | 13/13 · 23,766 req · 0.6s | 1/13 | **13/13 · 15,189 req · 0.2s** |
+| soft-404 | every unknown path is a 200 page whose size changes every time | 7/7 · **3,679 false positives** | 1/7 | **7/7 · 0 false positives** |
 | spa | catch-all app shell; endpoints only in JS, `robots.txt`, sitemap, headers | 4/11 | 5/11 | **11/11** |
-| rate-limited | the classic site behind a 40 req/s limit answering 429 | 3/13 | 1/13 | **13/13** (7 min — the limit allows no faster) |
+| rate-limited | the classic site behind a 40 req/s limit answering 429 | 2/13 | 1/13 | **13/13** (7 min — the limit allows no faster) |
 | api-params | `/api/user?id=FUZZ`; misses are 200 JSON with a random id and timestamp | 4/4 | — | 4/4 (tie) |
-| api-multi | `/api/access?u=FUZZ&r=FUZZ2`, only specific pairs valid, random-JSON misses | 2/3 · **182 false positives** | — | **3/3 · 0 false positives** |
+| api-multi | `/api/access?u=FUZZ&r=FUZZ2`, only specific pairs valid, random-JSON misses | 1/3 · **159 false positives** | — | **3/3 · 0 false positives** |
 
 On the classic site hellhound also classifies what it found — 5 sensitive files, 2 directory listings, the exposed site copy and a password form posting over HTTP. ffuf and katana report URLs only.
 
 Raw speed, plain 404 server, 30,000 words, no recursion: hellhound ≈ 90,000 req/s, ffuf ≈ 47,000 req/s.
 
-Where they are still ahead: ffuf's `-replay-proxy` and interactive console; katana's browser that actually *clicks* through pages and submits POST/JS-driven forms (hellhound's `-render` reads the rendered DOM and it auto-submits only idempotent GET forms), and katana's subdomain-wide crawl scope. On the soft-404 site hellhound takes 4.5s to ffuf's 0.3s — the cost of actually filtering.
+Where they are still ahead: ffuf's interactive console (pause a scan and change filters); katana's browser that actually *clicks* through pages and submits POST/JS-driven forms (hellhound's `-render` reads the rendered DOM and it auto-submits only idempotent GET forms), its authenticated crawling from a recorded login, and its Wappalyzer-scale technology detection. On the soft-404 site hellhound takes 4.6s to ffuf's 0.2s — the cost of actually filtering.
 
 ## How calibration actually works
 
@@ -94,10 +94,10 @@ flowchart LR
 ## Install
 
 ```bash
-go install github.com/securewithharshitrajput/hellhound/cmd/hellhound@v0.13.0
+go install github.com/securewithharshitrajput/hellhound/cmd/hellhound@v0.14.0
 ```
 
-(Pin to a tagged version like `@v0.13.0` rather than `@latest` — Go's module proxy caches version lookups, and `@latest` against an untagged commit can serve a stale result until the proxy's cache naturally refreshes. A tagged release doesn't have that problem.)
+(Pin to a tagged version like `@v0.14.0` rather than `@latest` — Go's module proxy caches version lookups, and `@latest` against an untagged commit can serve a stale result until the proxy's cache naturally refreshes. A tagged release doesn't have that problem.)
 
 This drops a `hellhound` binary into `$(go env GOBIN)` (usually `~/go/bin`) — the same place `ffuf`/`katana` live. Make sure that's on your `PATH` and you're done:
 
@@ -251,6 +251,15 @@ The banner at the top is randomized per run (Metasploit-style rotating tips) and
 | `-fl` | — | Never report responses with exactly this many lines: `-fl 1,57` |
 | `-fr` | — | Never report responses whose body matches this regex: `-fr "Access denied"`. Wins over `-mr` |
 | `-mr` | — | Always report responses whose body matches this regex, even when calibration judged them to be the not-found page |
+| `-mt` | — | Always report responses whose time matches, in milliseconds: `-mt ">2000"`. A slow answer to one guessed value is how blind time-based bugs show |
+| `-ft` | — | Never report responses whose time matches: `-ft ">5000"`, `-ft "<10"`. Wins over `-mt` |
+| `-p` | — | Pause before every request, in seconds: `-p 0.5`, or a random range `-p 0.5-2` for targets that ban steady machine-like traffic |
+| `-replay-proxy` | — | Send every hit once more through this proxy (`http://127.0.0.1:8080` for Burp/ZAP), exactly as it was found — method, headers and body — so the proxy history holds only what matters. Crawled pages and live archived URLs are replayed as GETs |
+| `-passive` | `false` | Also collect the URLs public archives recorded for the host — Wayback Machine, Common Crawl, AlienVault OTX — check which still answer, and feed them to the crawl and the wordlist. **Sends the hostname to those services.** OTX needs a free key in `OTX_API_KEY` |
+| `-passive-sources` | `wayback,commoncrawl,otx` | Archives to query with `-passive` |
+| `-passive-max` | `2000` | Most archived URLs checked on the live site (similar URLs are first capped per pattern by `-crawl-similar`) |
+| `-session` | `false` | Keep the cookies the site sets and send them back, like a browser — for sites that hand out a session or anti-bot cookie on the first visit |
+| `-subdomains` | `false` | Let the crawl and `-passive` cover the target's root domain and all its subdomains (`www.example.com` → `api.example.com`); fuzzing stays on `-u`. Use with a tight `-scope` on shared domains |
 | `-X` | `GET` (`POST` with `-d`) | HTTP method in FUZZ mode |
 | `-d` | — | Request body in FUZZ mode, e.g. `-d 'user=admin&pass=FUZZ'` |
 | `-show-assets` | `false` | List every static asset found by `-crawl` instead of one summary line |
@@ -310,7 +319,7 @@ This isn't "it compiled, ship it." The analyzer and engine were deliberately put
 - **50,000-word stress test** against a live server — found and fixed a ~0.1% false-positive edge case in redaction ordering
 - **Goroutine leak checks** across repeated scans
 
-237 tests and fuzz targets passing (every Tier-A detector carries fingerprint, false-positive-rejection and catch-all-target regression tests, plus fuzzing of everything that parses target-controlled bodies and headers), `go vet` and `gofmt` clean, zero known crashes.
+261 tests and fuzz targets passing (every Tier-A detector carries fingerprint, false-positive-rejection and catch-all-target regression tests, plus fuzzing of everything that parses target-controlled bodies and headers), `go vet` and `gofmt` clean, zero known crashes.
 
 ```bash
 go test ./...
@@ -419,6 +428,15 @@ Precedence: profile < config file < command line.
 | `quick` | root directory only, 60 workers |
 | `deep` | depth 4, crawling to depth 5 (2000 pages), 8 calibration probes |
 | `gentle` | 4 workers, 8 requests/sec, depth 1, 20s timeout — for fragile or production targets |
+
+## Passive: URLs the archives remember
+
+`-passive` asks the Wayback Machine, Common Crawl and AlienVault OTX for every URL they recorded for the host (in parallel; a failing archive is reported, not fatal), then requests each one once on the live site — through the normal engine, so scope, rate limits and headers apply — and lists those that still answer under `[passive]`. Old URLs are where retired admin pages, forgotten API versions and backups turn up: nothing on today's site links to them and no wordlist names them.
+
+- Attack probes recorded by archives (other people's `"><script>…`, `' union select…`) are dropped — on a popular domain they are a large share of what the archives hold.
+- Static assets other than scripts are dropped; similar URLs (`/product/1`, `/product/2`…) are capped per pattern before anything is sent.
+- Every live archived URL becomes a crawl seed and its path segments become fuzz words.
+- Querying the archives **sends the hostname to them** — that is why it is off unless asked for. Nothing is ever sent to the archives about the target beyond its name.
 
 ## Crawling
 

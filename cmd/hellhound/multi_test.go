@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testFlagSet() *flag.FlagSet {
@@ -64,5 +65,20 @@ func TestParseRawRequest(t *testing.T) {
 	}
 	if _, err := parseRawRequest([]byte("GET / HTTP/1.1\n\n"), "https"); err == nil {
 		t.Error("a request without Host should be rejected")
+	}
+}
+
+func TestParseDelay(t *testing.T) {
+	lo, hi, err := parseDelay("0.5-2")
+	if err != nil || lo != 500*time.Millisecond || hi != 2*time.Second {
+		t.Errorf("0.5-2: %s %s %v", lo, hi, err)
+	}
+	if lo, hi, _ := parseDelay("0.1"); lo != 100*time.Millisecond || hi != lo {
+		t.Errorf("0.1: %s %s", lo, hi)
+	}
+	for _, bad := range []string{"x", "2-1", "-1", "0.1-x", "700"} {
+		if _, _, err := parseDelay(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
 	}
 }

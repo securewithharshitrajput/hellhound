@@ -46,7 +46,7 @@ func keywordHostMatcher(pattern string) func(string) bool {
 // runKeywordMode fuzzes one request template and reports like a discovery
 // scan. It returns the process exit code.
 func runKeywordMode(ctx context.Context, eng *engine.Engine, t discover.Template, lists [][]string, mode string, opts discover.Options,
-	target string, em *emitter, prog *progress, jsonOut, csvOut, sarifOut string) int {
+	target string, em *emitter, prog *progress, jsonOut, csvOut, sarifOut string, replay func([]discover.Result)) int {
 	if len(lists) == 0 {
 		fmt.Fprintln(errw, "hellhound: invalid arguments: FUZZ mode needs a wordlist (-w file)")
 		return 2
@@ -80,6 +80,7 @@ func runKeywordMode(ctx context.Context, eng *engine.Engine, t discover.Template
 	} else {
 		em.findings(rep, results, nil)
 	}
+	replay(results)
 	writeOutput("JSON", jsonOut, rep, report.WriteJSON)
 	writeOutput("CSV", csvOut, rep, report.WriteCSV)
 	writeOutput("SARIF", sarifOut, rep, report.WriteSARIF)
