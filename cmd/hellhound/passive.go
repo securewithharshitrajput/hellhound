@@ -30,7 +30,7 @@ func runPassive(ctx context.Context, eng *engine.Engine, baseURL, sources string
 			list = append(list, s)
 		}
 	}
-	fmt.Fprintf(errw, "\nhellhound: asking %s for the URLs they recorded for %s (this sends the hostname to those services)...\n", strings.Join(list, ", "), u.Hostname())
+	ui.Printf("\nhellhound: asking %s for the URLs they recorded for %s (this sends the hostname to those services)...\n", strings.Join(list, ", "), u.Hostname())
 	tr := &http.Transport{Proxy: http.ProxyFromEnvironment}
 	if proxy != "" {
 		if pu, err := url.Parse(proxy); err == nil {
@@ -54,14 +54,14 @@ func runPassive(ctx context.Context, eng *engine.Engine, baseURL, sources string
 			parts = append(parts, fmt.Sprintf("%s %d", s, res.PerSource[s]))
 		}
 	}
-	fmt.Fprintf(errw, "hellhound: archives returned %d distinct URL(s): %s\n", len(res.URLs), strings.Join(parts, ", "))
+	ui.Printf("hellhound: archives returned %d distinct URL(s): %s\n", len(res.URLs), strings.Join(parts, ", "))
 	if len(res.URLs) == 0 || ctx.Err() != nil {
 		return nil
 	}
-	fmt.Fprintf(errw, "hellhound: checking which archived URLs still answer...\n")
+	ui.Printf("hellhound: checking which archived URLs still answer...\n")
 	live, checked := discover.CheckPassive(ctx, eng, res.URLs, perPattern, max)
 	sort.Slice(live, func(i, j int) bool { return live[i].URL < live[j].URL })
-	fmt.Fprintf(errw, "hellhound: passive done in %s — %d of %d checked URL(s) still answer\n", time.Since(start).Round(time.Millisecond), len(live), checked)
+	ui.Printf("hellhound: passive done in %s — %d of %d checked URL(s) still answer\n", time.Since(start).Round(time.Millisecond), len(live), checked)
 
 	if !em.text() {
 		for _, p := range live {

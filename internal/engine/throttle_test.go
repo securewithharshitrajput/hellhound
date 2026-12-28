@@ -198,3 +198,36 @@ func TestDelayPausesEachRequest(t *testing.T) {
 		t.Errorf("4 requests with a 50-80ms delay took %s", el)
 	}
 }
+
+// SetRate takes effect mid-run, and 0 removes the limit.
+func TestSetRateAtRuntime(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) }))
+	defer srv.Close()
+	eng := New(DefaultConfig())
+	batch := func(n int) time.Duration {
+		reqs := make([]Request, n)
+		for i := range reqs {
+			reqs[i] = Request{Method: "GET", URL: srv.URL}
+		}
+		start := time.Now()
+		eng.DoAll(context.Background(), reqs)
+		return time.Since(start)
+	}
+	if d := batch(30); d > time.Second {
+		t.Fatalf("unlimited batch took %s", d)
+	}
+	eng.SetRate(20)
+	if eng.RatePerSec() != 20 {
+		t.Errorf("RatePerSec = %d, want 20", eng.RatePerSec())
+	}
+	if d := batch(21); d < 900*time.Millisecond {
+		t.Errorf("21 requests at 20/s took only %s", d)
+	}
+	eng.SetRate(0)
+	if eng.RatePerSec() != 0 {
+		t.Errorf("RatePerSec after SetRate(0) = %d", eng.RatePerSec())
+	}
+	if d := batch(30); d > time.Second {
+		t.Errorf("after removing the limit, batch took %s", d)
+	}
+}

@@ -221,6 +221,9 @@ type Engine struct {
 	winSent      int64
 	// Throttles counts how many times auto-throttling slowed the scan.
 	Throttles atomic.Int64
+	// ceiling is the operator's rate (-rate, or SetRate): automatic
+	// recovery after 429s never raises the rate above it. 0 means none.
+	ceiling atomic.Int64
 
 	// 429 adaptation: recent successful answers are timed so a rate limit
 	// can be met at the rate the server actually allows.
@@ -307,6 +310,7 @@ func NewErr(cfg Config) (*Engine, error) {
 	}
 	if cfg.RatePerSec > 0 {
 		e.rate.Store(newLimiter(cfg.RatePerSec))
+		e.ceiling.Store(int64(cfg.RatePerSec))
 	}
 	e.winStart = time.Now()
 	ready := make(chan struct{})
@@ -499,8 +503,8 @@ func (e *Engine) noteOK() {
 	if l := e.rate.Load(); l != nil {
 		cur := l.perSec()
 		next := cur + max(1, cur/10)
-		if e.cfg.RatePerSec > 0 && next > e.cfg.RatePerSec {
-			next = e.cfg.RatePerSec
+		if c := int(e.ceiling.Load()); c > 0 && next > c {
+			next = c
 		}
 		l.setRate(next)
 	}
@@ -652,6 +656,29 @@ func (e *Engine) RatePerSec() int {
 		return l.perSec()
 	}
 	return 0
+}
+
+// SetRate changes the request rate while a scan runs (the interactive
+// console's live -rate): perSec requests a second across all workers, or 0
+// for no limit. The new rate becomes the operator's ceiling — automatic
+// slowdowns (timeouts, 429s) may still lower it, and recovery never raises
+// it above this value. It applies from the next request.
+func (e *Engine) SetRate(perSec int) {
+	e.thrMu.Lock()
+	defer e.thrMu.Unlock()
+	e.ceiling.Store(int64(perSec))
+	e.okMu.Lock()
+	e.rlLimited = false
+	e.okMu.Unlock()
+	if perSec <= 0 {
+		e.rate.Store(nil)
+		return
+	}
+	if l := e.rate.Load(); l != nil {
+		l.setRate(perSec)
+		return
+	}
+	e.rate.Store(newLimiter(perSec))
 }
 
 // isDroppedConnection reports whether err is a connection that was reset,

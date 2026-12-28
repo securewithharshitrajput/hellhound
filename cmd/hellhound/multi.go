@@ -124,7 +124,7 @@ func childArgs(fs *flag.FlagSet, args []string, target string) []string {
 func runMany(fs *flag.FlagSet, args, targets []string, mode string) int {
 	exe, err := os.Executable()
 	if err != nil {
-		fmt.Fprintf(errw, "hellhound: error: cannot find own executable: %v\n", err)
+		ui.Printf("hellhound: error: cannot find own executable: %v\n", err)
 		return 1
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -135,7 +135,7 @@ func runMany(fs *flag.FlagSet, args, targets []string, mode string) int {
 			break
 		}
 		if mode == modeText {
-			fmt.Fprintf(errw, "\nhellhound: ==== target %d/%d: %s ====\n", i+1, len(targets), t)
+			ui.Printf("\nhellhound: ==== target %d/%d: %s ====\n", i+1, len(targets), t)
 		}
 		cmd := exec.Command(exe, childArgs(fs, args, t)...)
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, os.Stdout, os.Stderr
@@ -145,7 +145,7 @@ func runMany(fs *flag.FlagSet, args, targets []string, mode string) int {
 		if errors.As(err, &ee) {
 			code = ee.ExitCode()
 		} else if err != nil {
-			fmt.Fprintf(errw, "hellhound: error: %s: %v\n", t, err)
+			ui.Printf("hellhound: error: %s: %v\n", t, err)
 			code = 1
 		}
 		if code == 130 || ctx.Err() != nil {

@@ -1,0 +1,532 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/securewithharshitrajput/hellhound/internal/discover"
+	"github.com/securewithharshitrajput/hellhound/internal/engine"
+	"github.com/securewithharshitrajput/hellhound/internal/report"
+	"github.com/securewithharshitrajput/hellhound/internal/wordlist"
+)
+
+// Runner runs one scan of one target, phase by phase. Each phase is a
+// method, called in order by Run, and the state they hand to each other
+// lives on the Runner — so a caller (the interactive console, a test) can
+// run, inspect or skip phases instead of having them fixed in one function.
+type Runner struct {
+	o   *options
+	cfg engine.Config
+	eng *engine.Engine
+	em  *emitter
+
+	ctx     context.Context // cancelled on Ctrl+C
+	scanCtx context.Context // also bounded by -max-time (discovery phases only)
+
+	pre      engine.Response // the homepage, fetched once by Preflight
+	seed     []string
+	words    []string
+	expected map[string]bool // words taken from the target itself
+	known    map[string]bool // pages the site already publishes
+	ms       discover.MineStats
+
+	passiveLive  []discover.PassiveLive
+	crawlResults []discover.CrawlResult
+	crawlForms   []discover.Form
+	crawlRoutes  []string
+	exts         []string
+	rootSens     []discover.SecurityFinding
+
+	disc        *discover.Discoverer
+	results     []discover.Result
+	interrupted bool
+	stateFailed bool
+
+	rep         report.JSONReport
+	listed      []discover.Result
+	hiddenKnown []discover.Result
+}
+
+// NewRunner builds the HTTP engine for o (scope guard, rate limits,
+// throttling callbacks) and the output emitter.
+func NewRunner(o *options) (*Runner, error) {
+	r := &Runner{o: o, em: newEmitter(o.mode, o.baseURL), expected: map[string]bool{}, known: map[string]bool{}}
+	cfg := engine.DefaultConfig()
+	cfg.Concurrency = o.concurrency
+	cfg.Timeout = o.timeout
+	cfg.InsecureSkipVerify = o.insecure
+	cfg.DefaultHeaders = o.headers
+	cfg.MaxBodyBytes = int64(o.maxBodyKB) * 1024
+	cfg.ProxyURL = o.proxyURL
+	cfg.RatePerSec = o.rate
+	cfg.Session = o.session
+	cfg.DelayMin, cfg.DelayMax = o.delayMin, o.delayMax
+	crawlSubdomains = o.subdomains
+	// Every request passes this guard. Even without a scope file the scan
+	// is confined to the target's own host and port: nothing a page links
+	// to, redirects to or lists in a sitemap can pull requests elsewhere.
+	targetHost := hostOf(o.baseURL)
+	sameHost := func(rawURL string) bool { return hostOf(rawURL) == targetHost }
+	if o.subdomains && !o.kwMode {
+		root := discover.RootDomain(strings.Split(targetHost, ":")[0])
+		sameHost = func(rawURL string) bool { return discover.InRootDomain(hostOf(rawURL), root) }
+		ui.Printf("hellhound: -subdomains: the crawl may follow %s and all its subdomains (keep -scope tight on shared domains)\n", root)
+	}
+	if o.kwMode && strings.Contains(strings.ToLower(targetHost), "fuzz") {
+		sameHost = keywordHostMatcher(targetHost)
+	}
+	sc := o.scope
+	cfg.Allow = func(rawURL string) bool {
+		return sameHost(rawURL) && sc.Allows(rawURL)
+	}
+	cfg.AutoThrottle = !o.noThrottle
+	// Rate-limit adjustments repeat as the engine probes back up and gets
+	// pushed down again; say so once, and again only if the rate keeps
+	// falling well below what was announced.
+	announced := 0
+	cfg.OnRateLimit = func(newRate int) {
+		if announced != 0 && newRate*2 > announced {
+			return
+		}
+		announced = newRate
+		ui.Line("hellhound: warning: the target is rate-limiting this scan (429); settling at about %d request(s)/sec and retrying — paths are re-checked, not skipped", newRate)
+	}
+	cfg.OnThrottle = func(newRate, timeouts int) {
+		ui.Line("hellhound: warning: %d requests timed out within 15s — the target is struggling or throttling the scan; slowing down to %d request(s)/sec (disable with -no-auto-throttle)", timeouts, newRate)
+	}
+	eng, err := engine.NewErr(cfg)
+	if err != nil {
+		return nil, err
+	}
+	r.cfg, r.eng = cfg, eng
+	ui.StartProgress(!o.noProgress, eng.Sent.Load)
+
+	if o.proxyURL != "" {
+		ui.Printf("hellhound: routing all requests through proxy %s\n", o.proxyURL)
+	}
+	if o.rate > 0 {
+		ui.Printf("hellhound: rate limited to %d request(s)/sec\n", o.rate)
+	}
+	return r, nil
+}
+
+// Engine is the runner's HTTP engine (for live controls such as SetRate).
+func (r *Runner) Engine() *engine.Engine { return r.eng }
+
+// Close releases the engine's idle connections and flushes output.
+func (r *Runner) Close() {
+	r.em.flush()
+	r.eng.Close()
+}
+
+// Run executes every phase in order and returns the process exit code:
+// 0 done, 1 target unreachable or scan error, 2 invalid -ext, 130
+// interrupted.
+func (r *Runner) Run(ctx context.Context) int {
+	r.ctx = ctx
+	// -max-time bounds the discovery phases only. Security checks and
+	// reporting run afterwards on ctx, so a time-limited scan still ends
+	// with a complete report of what it found.
+	scanCtx, cancelScan := ctx, context.CancelFunc(func() {})
+	if r.o.maxTime > 0 {
+		scanCtx, cancelScan = context.WithTimeout(ctx, r.o.maxTime)
+	}
+	defer cancelScan()
+	r.scanCtx = scanCtx
+
+	if r.o.kwMode {
+		return r.RunKeyword()
+	}
+	if code, ok := r.Preflight(); !ok {
+		return code
+	}
+	r.PrepareWords()
+	r.Mine()
+	r.DetectTech()
+	r.Passive()
+	r.Crawl()
+	if code, ok := r.Extensions(); !ok {
+		return code
+	}
+	r.RootSensitive()
+	if code, ok := r.Discover(); !ok {
+		return code
+	}
+	r.Summarize()
+	r.Security()
+	r.Report()
+	return r.Finish()
+}
+
+// RunKeyword runs FUZZ mode: one calibrated request template instead of
+// directory discovery.
+func (r *Runner) RunKeyword() int {
+	o, ctx := r.o, r.ctx
+	return runKeywordMode(ctx, r.eng, o.kwTmpl, o.wordLists, o.wordlistMode, discover.Options{
+		CalibrationN: o.calibN, MatchCodes: o.mcSet, FilterCodes: o.fcSet, FilterSizes: o.fsSet,
+		FilterWords: o.fwSet, FilterLines: o.flSet, FilterRegex: o.frRe, MatchRegex: o.mrRe, FilterTime: o.ftRule, MatchTime: o.mtRule,
+		OnProgress: ui.Update,
+		OnWarning: func(_ string, err error) {
+			ui.Line("hellhound: warning: %s", report.Clean(err.Error()))
+		},
+	}, o.target, r.em, o.jsonOut, o.csvOut, o.sarifOut, func(rs []discover.Result) {
+		replayHits(ctx, r.cfg, o.replayProxy, rs, nil, nil)
+	})
+}
+
+// Preflight fails fast on an unreachable target. Without this every phase
+// runs against nothing and the run ends with a clean-looking "0 findings",
+// exit 0 — indistinguishable from a real scan of a clean target.
+func (r *Runner) Preflight() (int, bool) {
+	pre := r.eng.DoAll(r.ctx, []engine.Request{{Method: "GET", URL: r.o.baseURL + "/"}})
+	r.pre = pre[0]
+	if len(pre) == 1 && pre[0].Err != nil && r.ctx.Err() == nil {
+		ui.Printf("hellhound: target is not reachable: %v\n", pre[0].Err)
+		ui.Println("hellhound: nothing was scanned (check the URL, scheme and port; use -k for a self-signed certificate on an authorized dev/staging target)")
+		return 1, false
+	}
+	return 0, true
+}
+
+// PrepareWords starts the wordlist from the built-in seed plus -w, or, when
+// resuming, from exactly the inputs the saved scan started with (so the
+// remaining directories are tested with the same candidates, and the
+// preparation phases are not repeated).
+func (r *Runner) PrepareWords() {
+	o := r.o
+	r.seed = wordlist.Merge(wordlist.Seed, o.userWords)
+	r.words = r.seed
+	if st := o.state; st != nil {
+		r.words, o.depth, o.calibN = st.Words, st.MaxDepth, st.CalibN
+		o.noMine, o.noTechMine, o.crawl = true, true, false
+		ui.Printf("hellhound: resuming from %s — %d director(ies) already done, %d queued, %d finding(s) so far (wordlist, -ext, -depth and -calibrate are taken from the saved scan)\n",
+			o.resumeFile, st.Checkpoint.DirsDone, len(st.Checkpoint.Pending), len(st.Checkpoint.Results))
+	}
+}
+
+// markExpected records the words after has that before did not: words
+// taken from the target itself (sitemap, robots.txt, links), which are
+// expected to exist and so are kept out of the discoverer's "implausibly
+// high hit rate" alarm.
+func (r *Runner) markExpected(before, after []string) {
+	had := make(map[string]bool, len(before))
+	for _, w := range before {
+		had[w] = true
+	}
+	for _, w := range after {
+		if !had[w] {
+			r.expected[w] = true
+		}
+	}
+}
+
+// Mine extends the wordlist from robots.txt, the sitemap, the homepage and
+// its scripts, and records the pages the site publishes as known.
+func (r *Runner) Mine() {
+	o := r.o
+	if o.noMine {
+		return
+	}
+	ui.Printf("hellhound: mining robots.txt + sitemap.xml + homepage + linked JS for target-derived words...\n")
+	r.words, r.ms = discover.BuildWordlistStats(r.scanCtx, r.eng, o.baseURL, r.seed)
+	r.markExpected(r.seed, r.words)
+	origin := o.baseURL
+	if u, err := url.Parse(o.baseURL); err == nil {
+		origin = u.Scheme + "://" + u.Host
+	}
+	for _, p := range append(append([]string(nil), r.ms.SitemapPaths...), r.ms.HomeLinks...) {
+		r.known[knownKey(origin+p)] = true
+	}
+	if extra := len(r.words) - len(r.seed); extra > 0 {
+		ui.Printf("hellhound: mined %d additional word(s) from the target itself\n", extra)
+	}
+	if len(r.ms.Failed) > 0 && r.scanCtx.Err() == nil {
+		ui.Printf("hellhound: warning: could not read %s — the target may be blocking or throttling this client, so fewer words were mined and tech detection may miss the stack\n", strings.Join(r.ms.Failed, ", "))
+	}
+}
+
+// DetectTech fingerprints the stack (one homepage fetch, then zero further
+// cost) and merges the detected stacks' curated paths into the wordlist.
+func (r *Runner) DetectTech() {
+	if r.scanCtx.Err() != nil || r.o.noTechMine {
+		return
+	}
+	detectedTechs := discover.DetectTech(r.scanCtx, r.eng, r.o.baseURL)
+	if len(detectedTechs) == 0 {
+		return
+	}
+	names := make([]string, len(detectedTechs))
+	for i, t := range detectedTechs {
+		names[i] = string(t)
+	}
+	ui.Printf("hellhound: detected stack(s): %s\n", strings.Join(names, ", "))
+	if tw := discover.WordsForTechs(detectedTechs); len(tw) > 0 {
+		before := len(r.words)
+		r.words = wordlist.Merge(r.words, tw)
+		if added := len(r.words) - before; added > 0 {
+			ui.Printf("hellhound: injected %d tech-specific word(s)\n", added)
+		}
+	}
+}
+
+// Passive checks archived URLs (-passive) on the live site before the
+// crawl, so the ones still answering become crawl seeds and fuzz words.
+func (r *Runner) Passive() {
+	o := r.o
+	if o.state != nil {
+		r.crawlResults = o.state.Crawl
+	}
+	if r.scanCtx.Err() != nil || !o.passive || o.state != nil {
+		return
+	}
+	r.passiveLive = runPassive(r.scanCtx, r.eng, o.baseURL, o.passiveSources, o.passiveMax, o.crawlSimilar, o.proxyURL, r.em)
+	pr := make([]discover.CrawlResult, len(r.passiveLive))
+	for i, p := range r.passiveLive {
+		pr[i] = discover.CrawlResult{URL: p.URL, Status: p.Status}
+	}
+	if pw := discover.WordsFromCrawl(pr); len(pw) > 0 {
+		before := len(r.words)
+		prev := r.words
+		r.words = wordlist.Merge(r.words, pw)
+		r.markExpected(prev, r.words)
+		if added := len(r.words) - before; added > 0 {
+			ui.Printf("hellhound: archived URLs contributed %d new fuzz word(s)\n", added)
+		}
+	}
+}
+
+// Crawl runs BEFORE fuzzing (when enabled) so its discoveries feed the fuzz
+// wordlist: a path segment the crawler reached by following a real link
+// becomes a word the fuzzer then tries in every directory. The two phases
+// reinforce each other instead of running independently — and because a
+// crawl-found page's segments are now fuzzed, those pages also land in the
+// structured report/output files, not just the [crawl] text.
+func (r *Runner) Crawl() {
+	o := r.o
+	if r.scanCtx.Err() == nil && o.crawl {
+		seeds := append(append([]string(nil), r.ms.SitemapPaths...), r.ms.RobotsPaths...)
+		for _, p := range r.passiveLive {
+			seeds = append(seeds, p.URL)
+		}
+		var cs discover.CrawlStats
+		r.crawlResults, cs = runCrawl(r.scanCtx, r.eng, o.baseURL, o.crawlDepth, o.crawlMax, o.crawlSimilar, o.showAssets, o.renderer, seeds, r.em)
+		r.crawlForms, r.crawlRoutes = cs.Forms, cs.Routes
+		if cw := discover.WordsFromCrawl(r.crawlResults); len(cw) > 0 {
+			before := len(r.words)
+			prev := r.words
+			r.words = wordlist.Merge(r.words, cw)
+			r.markExpected(prev, r.words)
+			if added := len(r.words) - before; added > 0 {
+				ui.Printf("hellhound: crawl contributed %d new fuzz word(s)\n", added)
+			}
+		}
+	}
+	for _, c := range r.crawlResults {
+		r.known[knownKey(c.URL)] = true
+	}
+}
+
+// Extensions parses -ext (or takes the saved scan's when resuming).
+func (r *Runner) Extensions() (int, bool) {
+	o := r.o
+	r.exts = []string{""}
+	if o.extStr != "" {
+		for _, e := range strings.Split(o.extStr, ",") {
+			e = strings.TrimSpace(e)
+			if e == "" {
+				continue
+			}
+			if !validExt(e) {
+				ui.Printf("hellhound: invalid -ext entry %q: an extension starts with '.' or '~' and contains only letters, digits, '.', '_', '-' and '~' (e.g. .bak,.old,~)\n", e)
+				return 2, false
+			}
+			r.exts = append(r.exts, e)
+		}
+	}
+	if o.state != nil {
+		r.exts = o.state.Extensions
+	}
+	return 0, true
+}
+
+// RootSensitive runs the root sensitive-file probes before fuzzing: they
+// are the most valuable checks, cost about sixty requests, and must not be
+// lost if the long fuzzing phase is interrupted.
+func (r *Runner) RootSensitive() {
+	if !r.o.noSecurity && r.scanCtx.Err() == nil {
+		r.rootSens = discover.ScanSensitive(r.scanCtx, r.eng, r.o.baseURL)
+	}
+}
+
+// Discover runs calibrated content discovery and reports how it ended.
+func (r *Runner) Discover() (int, bool) {
+	o := r.o
+	opts := discover.Options{
+		BaseURL:      o.baseURL,
+		Wordlist:     r.words,
+		CalibrationN: o.calibN,
+		MaxDepth:     o.depth,
+		Extensions:   r.exts,
+		MatchCodes:   o.mcSet,
+		FilterCodes:  o.fcSet,
+		FilterSizes:  o.fsSet,
+		FilterWords:  o.fwSet,
+		FilterLines:  o.flSet,
+		FilterRegex:  o.frRe,
+		FilterTime:   o.ftRule,
+		MatchTime:    o.mtRule,
+		MatchRegex:   o.mrRe,
+		Expected:     r.expected,
+		Home:         discover.SnapshotHome(r.pre),
+		OnProgress:   ui.Update,
+		OnWarning: func(dir string, err error) {
+			ui.Line("hellhound: warning: scanning %s: %s (continuing)", report.Clean(dir), report.Clean(err.Error()))
+		},
+	}
+	opts.OnCheckpoint = func(cp discover.Checkpoint) {
+		ui.DirDone(len(cp.Results))
+		if o.resumeFile == "" || r.stateFailed {
+			return
+		}
+		st := &scanState{Target: o.baseURL, Words: r.words, Extensions: r.exts, MaxDepth: o.depth, CalibN: o.calibN, Crawl: r.crawlResults, Checkpoint: cp}
+		if err := saveState(o.resumeFile, st); err != nil {
+			r.stateFailed = true
+			ui.Line("hellhound: warning: could not save resume state to %s: %v (the scan continues, but cannot be resumed)", o.resumeFile, err)
+		}
+	}
+	if o.state != nil {
+		opts.Resume = &o.state.Checkpoint
+	}
+	r.disc = discover.New(r.eng, opts)
+
+	ui.Printf("hellhound: calibrating + scanning %s with %d words x %d extensions (depth=%d, concurrency=%d)\n",
+		o.target, len(r.words), len(r.exts), o.depth, o.concurrency)
+
+	start := time.Now()
+	results, err := r.disc.Run(r.scanCtx, "/")
+	ui.Clear()
+	if err != nil {
+		ui.Printf("hellhound: error: %v\n", err)
+		return 1, false
+	}
+	r.results = results
+	r.interrupted = r.ctx.Err() != nil
+	timedOut := !r.interrupted && r.scanCtx.Err() != nil
+	if r.interrupted || timedOut {
+		why := "interrupted"
+		if timedOut {
+			why = fmt.Sprintf("reached -max-time %s", o.maxTime)
+		}
+		ui.Printf("hellhound: %s after %s, sent %d requests — showing partial results below\n",
+			why, time.Since(start).Round(time.Millisecond), r.eng.Sent.Load())
+		if o.resumeFile != "" && !r.stateFailed {
+			ui.Printf("hellhound: progress is saved in %s — run the same command again to continue from the last completed directory\n", o.resumeFile)
+		} else if o.resumeFile == "" {
+			ui.Println("hellhound: tip: add -resume <file> to be able to continue an interrupted scan")
+		}
+		ui.Println()
+	} else {
+		if o.resumeFile != "" {
+			os.Remove(o.resumeFile) // finished: nothing left to resume
+		}
+		ui.Printf("hellhound: done in %s, sent %d requests (%d backoff pauses)\n\n",
+			time.Since(start).Round(time.Millisecond), r.eng.Sent.Load(), r.eng.Backoffs.Load())
+	}
+	if n := r.eng.Throttles.Load(); n > 0 {
+		ui.Printf("hellhound: slowed down %d time(s) because the target was timing out; finished at %d request(s)/sec\n", n, r.eng.RatePerSec())
+	}
+
+	if r.disc.Blocked() {
+		ui.Println("hellhound: warning: the target's firewall blocked part of this scan, so the results below are INCOMPLETE — wait a while and re-run with a lower -rate (e.g. -rate 3 -c 2) to cover the rest")
+	}
+	return 0, true
+}
+
+// Summarize separates the hits that are pages the site already links to
+// (unless -show-known) and builds the report.
+func (r *Runner) Summarize() {
+	o := r.o
+	r.listed = r.results
+	if !o.showKnown {
+		r.listed = r.results[:0:0]
+		hidden := 0
+		for _, res := range r.results {
+			if isKnown(r.known, r.expected, o.baseURL, res) {
+				hidden++
+				r.hiddenKnown = append(r.hiddenKnown, res)
+				continue
+			}
+			r.listed = append(r.listed, res)
+		}
+		if hidden > 0 {
+			ui.Printf("hellhound: %d hit(s) are pages or assets the site already links to (sitemap, crawl, homepage) — not listed as findings; add -show-known to include them\n", hidden)
+		}
+	}
+	r.rep = report.Build(o.target, r.listed)
+	r.rep.AddKnown(r.hiddenKnown)
+	r.rep.AddCrawl(r.crawlResults, r.crawlForms)
+	r.rep.Passive = r.passiveLive
+	r.rep.Routes = r.crawlRoutes
+}
+
+// Security runs the Tier-A security phases. Each one is independent and
+// skippable; the combined findings land in the same report so
+// stdout/CSV/SARIF all surface them uniformly. These phases DO issue extra
+// requests (sensitive probes + per-discovered-endpoint OPTIONS +
+// per-redirect-param probe), so -no-security turns the whole thing off for
+// a pure discovery run. Both fuzz-discovered AND crawl-discovered URLs are
+// classified — a page reached only by following a link still deserves
+// open-redirect/method checks and still leaks headers worth capturing.
+func (r *Runner) Security() {
+	if r.o.noSecurity {
+		return
+	}
+	allResults := append([]discover.Result{}, r.results...)
+	allResults = append(allResults, discover.AsResults(r.crawlResults)...)
+	found := runSecurityScans(r.ctx, r.eng, r.o.baseURL, allResults, r.rootSens, r.interrupted)
+	found = append(found, discover.ClassifyForms(r.crawlForms)...)
+	r.rep.SecurityFindings = report.CleanFindings(found)
+}
+
+// Report prints the findings and runs the phases that follow them (API
+// spec probing, vhosts, replay to a proxy), then writes the report files.
+func (r *Runner) Report() {
+	o, ctx := r.o, r.ctx
+	if r.em.text() {
+		report.WriteSummary(os.Stdout, r.rep)
+	} else {
+		r.em.findings(r.rep, r.listed, r.hiddenKnown)
+	}
+
+	if ctx.Err() == nil {
+		runAPIDiscovery(ctx, r.eng, o.baseURL, r.em)
+	}
+
+	if ctx.Err() == nil && o.vhostFile != "" {
+		runVHostScan(ctx, r.eng, o.baseURL, o.vhostFile, o.calibN, r.em)
+	}
+
+	replayHits(ctx, r.cfg, o.replayProxy, r.results, r.crawlResults, r.passiveLive)
+
+	writeOutput("JSON", o.jsonOut, r.rep, report.WriteJSON)
+	writeOutput("CSV", o.csvOut, r.rep, report.WriteCSV)
+	writeOutput("SARIF", o.sarifOut, r.rep, report.WriteSARIF)
+}
+
+// Finish reports out-of-scope requests and returns the exit code.
+func (r *Runner) Finish() int {
+	if n := r.eng.Blocked.Load(); n > 0 {
+		ui.Printf("hellhound: %d request(s) were not sent because they fell outside the allowed scope\n", n)
+	}
+	if r.interrupted {
+		// Partial results were printed and written, but the scan did not
+		// finish: exit like any interrupted program so scripts and CI do
+		// not mistake it for a completed run.
+		return 130
+	}
+	return 0
+}

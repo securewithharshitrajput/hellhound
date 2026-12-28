@@ -90,6 +90,17 @@ func (p *progress) Println(format string, a ...any) {
 	fmt.Fprintf(p.w, format+"\n", a...)
 }
 
+// raw writes s as given, clearing the status line first.
+func (p *progress) raw(s string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.drawn {
+		fmt.Fprint(p.w, "\r\x1b[K")
+		p.drawn = false
+	}
+	io.WriteString(p.w, s)
+}
+
 // Clear removes the status line.
 func (p *progress) Clear() {
 	p.mu.Lock()

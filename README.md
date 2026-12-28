@@ -61,7 +61,7 @@ On the classic site hellhound also classifies what it found — 5 sensitive file
 
 Raw speed, plain 404 server, 30,000 words, no recursion: hellhound ≈ 90,000 req/s, ffuf ≈ 47,000 req/s.
 
-Where they are still ahead: ffuf's interactive console (pause a scan and change filters); katana's browser that actually *clicks* through pages and submits POST/JS-driven forms (hellhound's `-render` reads the rendered DOM and it auto-submits only idempotent GET forms), its authenticated crawling from a recorded login, and its Wappalyzer-scale technology detection. On the soft-404 site hellhound takes 0.5s to ffuf's 0.2s — ffuf is faster only because it filters nothing (3,605 false positives); hellhound was 4.6s before v0.15 removed a per-response regex compile.
+Where they are still ahead: ffuf's interactive console (pause a scan and change filters); katana's browser that actually *clicks* through pages and submits POST/JS-driven forms (hellhound's `-render` reads the rendered DOM and it auto-submits only idempotent GET forms), its authenticated crawling from a recorded login, and its Wappalyzer-scale technology detection. On the soft-404 site hellhound takes 0.5s to ffuf's 0.2s — ffuf is faster only because it filters nothing (3,605 false positives); hellhound took 4.6s before a per-response regex compile was removed.
 
 ## How calibration actually works
 

@@ -46,9 +46,9 @@ func keywordHostMatcher(pattern string) func(string) bool {
 // runKeywordMode fuzzes one request template and reports like a discovery
 // scan. It returns the process exit code.
 func runKeywordMode(ctx context.Context, eng *engine.Engine, t discover.Template, lists [][]string, mode string, opts discover.Options,
-	target string, em *emitter, prog *progress, jsonOut, csvOut, sarifOut string, replay func([]discover.Result)) int {
+	target string, em *emitter, jsonOut, csvOut, sarifOut string, replay func([]discover.Result)) int {
 	if len(lists) == 0 {
-		fmt.Fprintln(errw, "hellhound: invalid arguments: FUZZ mode needs a wordlist (-w file)")
+		ui.Println("hellhound: invalid arguments: FUZZ mode needs a wordlist (-w file)")
 		return 2
 	}
 	if mode == "" {
@@ -64,16 +64,16 @@ func runKeywordMode(ctx context.Context, eng *engine.Engine, t discover.Template
 	if strings.Contains(t.Body, discover.Keyword) {
 		where = append(where, "body")
 	}
-	fmt.Fprintf(errw, "hellhound: FUZZ mode — calibrating, then fuzzing the %s with %s (%s)...\n",
+	ui.Printf("hellhound: FUZZ mode — calibrating, then fuzzing the %s with %s (%s)...\n",
 		strings.Join(where, " + "), workload(lists, mode), mode)
 	start := time.Now()
 	results, err := discover.KeywordFuzzMulti(ctx, eng, t, lists, mode, opts)
-	prog.Clear()
+	ui.Clear()
 	if err != nil {
-		fmt.Fprintf(errw, "hellhound: error: %v\n", err)
+		ui.Printf("hellhound: error: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(errw, "hellhound: done in %s, sent %d requests (%d backoff pauses)\n\n", time.Since(start).Round(time.Millisecond), eng.Sent.Load(), eng.Backoffs.Load())
+	ui.Printf("hellhound: done in %s, sent %d requests (%d backoff pauses)\n\n", time.Since(start).Round(time.Millisecond), eng.Sent.Load(), eng.Backoffs.Load())
 	rep := report.Build(target, results)
 	if em.text() {
 		report.WriteSummary(os.Stdout, rep)

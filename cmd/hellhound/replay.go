@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/securewithharshitrajput/hellhound/internal/discover"
 	"github.com/securewithharshitrajput/hellhound/internal/engine"
@@ -23,7 +22,7 @@ func replayHits(ctx context.Context, base engine.Config, proxy string, results [
 	cfg.DelayMin, cfg.DelayMax = 0, 0
 	eng, err := engine.NewErr(cfg)
 	if err != nil {
-		fmt.Fprintf(errw, "hellhound: warning: -replay-proxy: %v\n", err)
+		ui.Printf("hellhound: warning: -replay-proxy: %v\n", err)
 		return
 	}
 	defer eng.Close()
@@ -61,8 +60,8 @@ func replayHits(ctx context.Context, base engine.Config, proxy string, results [
 		}
 	}
 	if failed == len(reqs) {
-		fmt.Fprintf(errw, "hellhound: warning: -replay-proxy: none of the %d hit(s) got through %s — is the proxy running? (HTTPS through Burp usually also needs -k)\n", len(reqs), proxy)
+		ui.Printf("hellhound: warning: -replay-proxy: none of the %d hit(s) got through %s — is the proxy running? (HTTPS through Burp usually also needs -k)\n", len(reqs), proxy)
 		return
 	}
-	fmt.Fprintf(errw, "hellhound: replayed %d hit(s) through %s (%d failed)\n", len(reqs), proxy, failed)
+	ui.Printf("hellhound: replayed %d hit(s) through %s (%d failed)\n", len(reqs), proxy, failed)
 }

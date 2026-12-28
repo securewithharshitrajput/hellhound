@@ -114,7 +114,40 @@ type Verdict struct {
 	Interesting bool
 	Reason      string // human-readable justification, e.g. "status 200, shape differs from baseline"
 	ClusterKey  uint64 // responses with the same ClusterKey are near-duplicates
+
+	// Structured calibration evidence: the same decision as Reason, as data,
+	// for -explain-cal and the cluster inspector. Stage names the check that
+	// decided; the fields after it carry its numbers (zero when they do not
+	// apply to that stage).
+	Stage          Stage   `json:"stage,omitempty"`
+	BaselineStatus int     `json:"baseline_status,omitempty"` // status of the not-found baseline compared against
+	Distance       int     `json:"distance,omitempty"`        // SimHash Hamming distance to it (shape stages; closest one for no-baseline-match)
+	Threshold      int     `json:"threshold,omitempty"`       // distance at or below which shapes count as the same page
+	NovelRatio     float64 `json:"novel_ratio,omitempty"`     // vocabulary stage: share of words never seen in a not-found page
+	NovelLimit     float64 `json:"novel_limit,omitempty"`     // vocabulary stage: share at or below which it is a not-found page
+	// Override names the operator filter or matcher (-fc, -fs, -fw, -fl,
+	// -fr, -ft, -mc, -mr, -mt) that replaced calibration's decision; the
+	// stage fields still describe what calibration itself concluded.
+	Override string `json:"override,omitempty"`
 }
+
+// Stage identifies which calibration check decided a Verdict.
+type Stage string
+
+const (
+	StageRequestError    Stage = "request-error"               // no answer
+	StageRateLimited     Stage = "rate-limited"                // 429 after retries
+	StageNotFoundStatus  Stage = "not-found-status"            // 404 or 410
+	StageUncalibrated    Stage = "uncalibrated"                // no baseline for the directory
+	StageJSONStructure   Stage = "json-structure"              // same JSON keys and fixed values as a not-found answer
+	StageShape           Stage = "shape"                       // SimHash within Threshold of a not-found page
+	StageShapeSymmetric  Stage = "shape-symmetric"             // the same, after redacting the word from both sides
+	StageVocabulary      Stage = "vocabulary"                  // made of a changing not-found page's own words
+	StageSlashRedirect   Stage = "path-normalization-redirect" // redirect that only collapsed "//"
+	StageNewRedirect     Stage = "new-redirect"                // a redirect no not-found probe produced
+	StageNoBaselineMatch Stage = "no-baseline-match"           // differs from every not-found shape: a finding
+	StageListedInIndex   Stage = "listed-in-index"             // named by a directory listing (not calibrated)
+)
 
 // simThreshold is the Hamming-distance cutoff (out of 64 bits) below which
 // two bodies are considered "the same template". Measured empirically: two
@@ -232,13 +265,13 @@ func (c *Calibrator) Classify(baseDir, path string, resp engine.Response) Verdic
 	// They carry no ClusterKey; ShapeKey computes one when a caller keeps
 	// such a response anyway (-mc 404).
 	if resp.Err != nil {
-		return Verdict{Interesting: false, Reason: "request error: " + resp.Err.Error()}
+		return Verdict{Interesting: false, Reason: "request error: " + resp.Err.Error(), Stage: StageRequestError}
 	}
 
 	// 429 means the target refused to answer (rate limiting), still, after
 	// the engine's backoff and retry. It says nothing about the path.
 	if resp.Status == 429 {
-		return Verdict{Interesting: false, Reason: "rate limited (429) — the target did not answer for this path"}
+		return Verdict{Interesting: false, Reason: "rate limited (429) — the target did not answer for this path", Stage: StageRateLimited}
 	}
 
 	// A 404 or 410 is the definition of "not found": never a discovery on
@@ -249,7 +282,7 @@ func (c *Calibrator) Classify(baseDir, path string, resp engine.Response) Verdic
 	// floods the report (seen live: /_next, /sitemap.xml reported as hits).
 	// -mc 404 can still surface them when an operator explicitly wants them.
 	if resp.Status == 404 || resp.Status == 410 {
-		return Verdict{Interesting: false, Reason: fmt.Sprintf("not found (%d)", resp.Status)}
+		return Verdict{Interesting: false, Reason: fmt.Sprintf("not found (%d)", resp.Status), Stage: StageNotFoundStatus}
 	}
 
 	echoed := echoedPath(path)
@@ -257,7 +290,7 @@ func (c *Calibrator) Classify(baseDir, path string, resp engine.Response) Verdic
 
 	// Hard-404s with no baseline match are boring regardless of calibration.
 	if b == nil {
-		return Verdict{Interesting: true, Reason: "no baseline (uncalibrated directory)", ClusterKey: hash}
+		return Verdict{Interesting: true, Reason: "no baseline (uncalibrated directory)", ClusterKey: hash, Stage: StageUncalibrated}
 	}
 
 	// Note: we deliberately do NOT require resp.Length's size bucket to match
@@ -270,7 +303,8 @@ func (c *Calibrator) Classify(baseDir, path string, resp engine.Response) Verdic
 	// exact where hashing and word overlap are thrown by request ids and
 	// timestamps.
 	if b.matchesJSONMiss(resp.Status, resp.Body, echoed, lastSegment(echoed)) {
-		return Verdict{Interesting: false, Reason: fmt.Sprintf("matches the not-found JSON structure (status %d)", resp.Status), ClusterKey: hash}
+		return Verdict{Interesting: false, Reason: fmt.Sprintf("matches the not-found JSON structure (status %d)", resp.Status), ClusterKey: hash,
+			Stage: StageJSONStructure, BaselineStatus: resp.Status}
 	}
 
 	// Cheap first pass: candidate hash (its own path redacted) vs the
@@ -278,7 +312,8 @@ func (c *Calibrator) Classify(baseDir, path string, resp engine.Response) Verdic
 	// majority of real soft-404s instantly.
 	for _, sig := range b.Signatures {
 		if sig.Status == resp.Status && Hamming(sig.Hash, hash) <= simThreshold {
-			return Verdict{Interesting: false, Reason: fmt.Sprintf("matches soft-404 baseline (status %d, shape dist %d)", sig.Status, Hamming(sig.Hash, hash)), ClusterKey: hash}
+			return Verdict{Interesting: false, Reason: fmt.Sprintf("matches soft-404 baseline (status %d, shape dist %d)", sig.Status, Hamming(sig.Hash, hash)), ClusterKey: hash,
+				Stage: StageShape, BaselineStatus: sig.Status, Distance: Hamming(sig.Hash, hash), Threshold: simThreshold}
 		}
 	}
 
@@ -312,7 +347,8 @@ func (c *Calibrator) Classify(baseDir, path string, resp engine.Response) Verdic
 			baseAdj = SimHash(sig.rawBody, sig.probeToken, sig.probeSeg, echoed, echoedSeg)
 		}
 		if Hamming(baseAdj, candCapped) <= simThreshold {
-			return Verdict{Interesting: false, Reason: fmt.Sprintf("matches soft-404 baseline after symmetric redaction (status %d, shape dist %d) — candidate word collided with template chrome", sig.Status, Hamming(baseAdj, candCapped)), ClusterKey: hash}
+			return Verdict{Interesting: false, Reason: fmt.Sprintf("matches soft-404 baseline after symmetric redaction (status %d, shape dist %d) — candidate word collided with template chrome", sig.Status, Hamming(baseAdj, candCapped)), ClusterKey: hash,
+				Stage: StageShapeSymmetric, BaselineStatus: sig.Status, Distance: Hamming(baseAdj, candCapped), Threshold: simThreshold}
 		}
 	}
 
@@ -332,7 +368,8 @@ func (c *Calibrator) Classify(baseDir, path string, resp engine.Response) Verdic
 			}
 			ratio := float64(novel) / float64(len(toks))
 			if ratio <= m.threshold {
-				return Verdict{Interesting: false, Reason: fmt.Sprintf("matches dynamic soft-404 baseline (status %d, %.0f%% new words, limit %.0f%%)", resp.Status, 100*ratio, 100*m.threshold), ClusterKey: hash}
+				return Verdict{Interesting: false, Reason: fmt.Sprintf("matches dynamic soft-404 baseline (status %d, %.0f%% new words, limit %.0f%%)", resp.Status, 100*ratio, 100*m.threshold), ClusterKey: hash,
+					Stage: StageVocabulary, BaselineStatus: resp.Status, NovelRatio: ratio, NovelLimit: m.threshold}
 			}
 		}
 	}
@@ -350,12 +387,16 @@ func (c *Calibrator) Classify(baseDir, path string, resp engine.Response) Verdic
 	// alone doesn't, so those are still reported.
 	if resp.Status >= 300 && resp.Status < 400 {
 		if isSlashNormalizationRedirect(echoed, resp.RedirectTo) {
-			return Verdict{Interesting: false, Reason: "path-normalization redirect (server collapsed // in the requested path), not a real resource", ClusterKey: hash}
+			return Verdict{Interesting: false, Reason: "path-normalization redirect (server collapsed // in the requested path), not a real resource", ClusterKey: hash, Stage: StageSlashRedirect}
 		}
-		return Verdict{Interesting: true, Reason: fmt.Sprintf("redirect (%d) -> %s, not in baseline", resp.Status, resp.RedirectTo), ClusterKey: hash}
+		v := Verdict{Interesting: true, Reason: fmt.Sprintf("redirect (%d) -> %s, not in baseline", resp.Status, resp.RedirectTo), ClusterKey: hash, Stage: StageNewRedirect}
+		b.closest(&v, resp.Status, hash)
+		return v
 	}
 
-	return Verdict{Interesting: true, Reason: fmt.Sprintf("status %d does not match any calibrated baseline shape", resp.Status), ClusterKey: hash}
+	v := Verdict{Interesting: true, Reason: fmt.Sprintf("status %d does not match any calibrated baseline shape", resp.Status), ClusterKey: hash, Stage: StageNoBaselineMatch}
+	b.closest(&v, resp.Status, hash)
+	return v
 }
 
 // isSlashNormalizationRedirect reports whether a redirect from reqPath to
@@ -625,4 +666,21 @@ func containsAny(lowered []byte, needles [][]byte) bool {
 		}
 	}
 	return false
+}
+
+// closest records on a finding how near it came to the nearest same-status
+// not-found shape: evidence for -explain-cal that it really is different.
+func (b *Baseline) closest(v *Verdict, status int, hash uint64) {
+	best := -1
+	for _, sig := range b.Signatures {
+		if sig.Status != status {
+			continue
+		}
+		if d := Hamming(sig.Hash, hash); best < 0 || d < best {
+			best = d
+		}
+	}
+	if best >= 0 {
+		v.BaselineStatus, v.Distance, v.Threshold = status, best, simThreshold
+	}
 }
