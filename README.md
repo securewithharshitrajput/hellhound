@@ -46,22 +46,22 @@ Pure brute force (ffuf) and pure crawling (katana) both treat every endpoint the
 
 ## Benchmark: hellhound vs ffuf vs katana
 
-Measured, not claimed. `go run ./bench` starts six local sites with a known ground truth and runs all three tools against them — same wordlist for every fuzzer (SecLists `common.txt`, 4,751 words), each with the flags its own docs recommend (ffuf `-ac -recursion -recursion-depth 2`, katana `-d 3 -jc -kf all`, hellhound `-crawl -depth 2`). Requests are counted by the sites themselves. The figures below are the run saved in [`bench/RESULTS.md`](bench/RESULTS.md); ffuf's calibration uses random probes, so its numbers shift slightly from run to run (e.g. 2–3/13 on rate-limited).
+Measured, not claimed. `go run ./bench` starts six local sites with a known ground truth and runs all three tools against them — same wordlist for every fuzzer (SecLists `common.txt`, 4,751 words), each with the flags its own docs recommend (ffuf `-ac -recursion -recursion-depth 2`, katana `-d 3 -jc -kf all`, hellhound `-crawl -depth 2`). Requests are counted by the sites themselves. The figures below are the run saved in [`bench/RESULTS.md`](bench/RESULTS.md); ffuf's calibration uses random probes, so its numbers shift slightly from run to run (e.g. 2–3/13 on rate-limited, 1–2/3 on api-multi).
 
 | Site | What makes it hard | ffuf | katana | **hellhound** |
 |---|---|---|---|---|
 | classic | hard 404s, leaked `.env`/`.git`, directory listings, a test copy | 13/13 · 23,766 req · 0.6s | 1/13 | **13/13 · 15,189 req · 0.2s** |
-| soft-404 | every unknown path is a 200 page whose size changes every time | 7/7 · **3,679 false positives** | 1/7 | **7/7 · 0 false positives** |
+| soft-404 | every unknown path is a 200 page whose size changes every time | 7/7 · **3,605 false positives** · 0.2s | 1/7 | **7/7 · 0 false positives** · 0.5s |
 | spa | catch-all app shell; endpoints only in JS, `robots.txt`, sitemap, headers | 4/11 | 5/11 | **11/11** |
-| rate-limited | the classic site behind a 40 req/s limit answering 429 | 2/13 | 1/13 | **13/13** (7 min — the limit allows no faster) |
+| rate-limited | the classic site behind a 40 req/s limit answering 429 | 3/13 | 1/13 | **13/13** (7 min — the limit allows no faster) |
 | api-params | `/api/user?id=FUZZ`; misses are 200 JSON with a random id and timestamp | 4/4 | — | 4/4 (tie) |
-| api-multi | `/api/access?u=FUZZ&r=FUZZ2`, only specific pairs valid, random-JSON misses | 1/3 · **159 false positives** | — | **3/3 · 0 false positives** |
+| api-multi | `/api/access?u=FUZZ&r=FUZZ2`, only specific pairs valid, random-JSON misses | 2/3 · **179 false positives** | — | **3/3 · 0 false positives** |
 
 On the classic site hellhound also classifies what it found — 5 sensitive files, 2 directory listings, the exposed site copy and a password form posting over HTTP. ffuf and katana report URLs only.
 
 Raw speed, plain 404 server, 30,000 words, no recursion: hellhound ≈ 90,000 req/s, ffuf ≈ 47,000 req/s.
 
-Where they are still ahead: ffuf's interactive console (pause a scan and change filters); katana's browser that actually *clicks* through pages and submits POST/JS-driven forms (hellhound's `-render` reads the rendered DOM and it auto-submits only idempotent GET forms), its authenticated crawling from a recorded login, and its Wappalyzer-scale technology detection. On the soft-404 site hellhound takes 4.6s to ffuf's 0.2s — the cost of actually filtering.
+Where they are still ahead: ffuf's interactive console (pause a scan and change filters); katana's browser that actually *clicks* through pages and submits POST/JS-driven forms (hellhound's `-render` reads the rendered DOM and it auto-submits only idempotent GET forms), its authenticated crawling from a recorded login, and its Wappalyzer-scale technology detection. On the soft-404 site hellhound takes 0.5s to ffuf's 0.2s — ffuf is faster only because it filters nothing (3,605 false positives); hellhound was 4.6s before v0.15 removed a per-response regex compile.
 
 ## How calibration actually works
 
