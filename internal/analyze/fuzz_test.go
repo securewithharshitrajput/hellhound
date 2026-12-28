@@ -1,7 +1,9 @@
 package analyze
 
 import (
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/securewithharshitrajput/hellhound/internal/engine"
 )
@@ -100,5 +102,65 @@ func FuzzClassify(f *testing.F) {
 		}
 		c.Learn("/", probes)
 		_ = c.Classify("/", "/candidate", fakeResp(realStatus, realBody))
+	})
+}
+
+// FuzzNormalizeMatchesRegex: the byte-search redaction must produce exactly
+// what the original single combined regex produces, for ASCII words (the
+// path the fast code takes). Any difference is a behaviour change.
+func FuzzNormalizeMatchesRegex(f *testing.F) {
+	for _, s := range [][3]string{
+		{"Contact your administrator. admin! /admin page", "/admin", "admin"},
+		{"Server time: 2026-10-27T17:51:42+05:30 id 05", "/05", "05"},
+		{"could not find /004cc4 ref 9793bb1f", "/004cc4", "004cc4"},
+		{"<a href=x>admin</a> admin> ADMIN", "/admin", "admin"},
+		{"aaaa aaa /aa/aa", "/aa", "aa"},
+		{"x-12-27T22:12:26.123456789+05:30 2026-12-27T22:12:26.123456789+05:30", "/2026", "2026"},
+		{"deadbeef1234 /deadbeef1234/", "/deadbeef1234", "deadbeef1234"},
+		{"", "/x", "x"},
+	} {
+		f.Add(s[0], s[1], s[2])
+	}
+	f.Fuzz(func(t *testing.T, body, a, b string) {
+		needles := []string{}
+		for _, n := range []string{a, b} {
+			n = strings.TrimSpace(n)
+			if n == "" {
+				continue
+			}
+			if !isASCII(n) || !utf8.ValidString(n) {
+				return // the fast path does not handle these; Normalize falls back to the regex
+			}
+			needles = append(needles, n)
+		}
+		if len(needles) == 0 || !isASCII(body) {
+			return
+		}
+		got := applyRedactions([]byte(body), redactionMatches([]byte(body), needles))
+		want := normalizeRegex([]byte(body), needles)
+		if string(got) != string(want) {
+			t.Fatalf("body=%q needles=%q\n fast:  %q\n regex: %q", body, needles, got, want)
+		}
+	})
+}
+
+// FuzzStoredVariantHashIsExact: when the candidate's word does not occur in
+// a stored not-found body, re-hashing that body with the word redacted must
+// give exactly the stored hash — the shortcut Classify takes.
+func FuzzStoredVariantHashIsExact(f *testing.F) {
+	f.Add("<p>Sorry, we couldn't find /zzabczz at 2026-12-27T10:00:00Z</p>", "zzabczz", "/admin", "admin")
+	f.Add("Request 3f9a8c7d1e2b4a — page /tok missing", "tok", "/x", "x")
+	f.Fuzz(func(t *testing.T, body, tok, path, word string) {
+		probePath := "/" + tok
+		low := asciiLower([]byte(body))
+		needles := lowerNeedles(path, word)
+		if needles == nil || len(needles) == 0 || containsAny(low, needles) {
+			return // the shortcut is not taken here
+		}
+		stored := SimHash([]byte(body), probePath, tok)
+		full := SimHash([]byte(body), probePath, tok, path, word)
+		if stored != full {
+			t.Fatalf("body=%q tok=%q path=%q word=%q: stored %x != full %x", body, tok, path, word, stored, full)
+		}
 	})
 }

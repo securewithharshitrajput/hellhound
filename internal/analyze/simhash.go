@@ -5,6 +5,7 @@
 package analyze
 
 import (
+	"bytes"
 	"hash/fnv"
 	"math/bits"
 	"regexp"
@@ -75,25 +76,41 @@ var volatileRe = regexp.MustCompile(`(?i)` + volatilePattern)
 // Neither fix requires reasoning about pattern ORDER once there's only
 // one pass — position alone decides it.
 func Normalize(body []byte, extra ...string) []byte {
-	patterns := make([]string, 0, len(extra)+1)
+	needles := make([]string, 0, len(extra))
 	for _, e := range extra {
-		e = strings.TrimSpace(e)
-		if e == "" {
-			continue
+		if e = strings.TrimSpace(e); e != "" {
+			needles = append(needles, e)
 		}
-		patterns = append(patterns, boundedPattern(e))
+	}
+	if len(needles) == 0 {
+		return replaceExceptBeforeTagClose(volatileRe, body)
+	}
+	for _, n := range needles {
+		if !isASCII(n) {
+			return normalizeRegex(body, needles)
+		}
+	}
+	return applyRedactions(body, redactionMatches(body, needles))
+}
+
+// normalizeRegex is the original single combined-regex pass, kept for
+// needles outside ASCII, where regexp's Unicode case folding ("ſ" matches
+// "s") cannot be reproduced by a byte search. It compiles per call, so it is
+// only the rare path.
+//
+// regexp.Compile (not MustCompile): extra originates from operator input —
+// a wordlist line, a vhost candidate hostname — that can contain invalid
+// UTF-8 if the file wasn't clean text. QuoteMeta escapes regex
+// metacharacters but does not repair invalid UTF-8, and Go's regexp engine
+// rejects a pattern containing it; MustCompile would turn that into a panic
+// that crashes the whole scan over one malformed wordlist byte. Falling
+// back to the fixed volatile pattern is a strictly better failure mode.
+func normalizeRegex(body []byte, needles []string) []byte {
+	patterns := make([]string, 0, len(needles)+1)
+	for _, n := range needles {
+		patterns = append(patterns, boundedPattern(n))
 	}
 	patterns = append(patterns, volatilePattern)
-
-	// regexp.Compile (not MustCompile): extra originates from operator
-	// input — a wordlist line, a vhost candidate hostname — that can
-	// contain invalid UTF-8 if the file wasn't clean text. QuoteMeta (used
-	// by boundedPattern) escapes regex metacharacters but does not repair
-	// invalid UTF-8, and Go's regexp engine rejects a pattern containing
-	// it; MustCompile would turn that rejection into a panic that crashes
-	// the entire scan over a single malformed wordlist byte. Falling back
-	// to just the fixed volatile pattern (which is always valid) is a
-	// strictly better failure mode than losing every result found so far.
 	re, err := regexp.Compile(`(?i)` + strings.Join(patterns, "|"))
 	if err != nil {
 		re = volatileRe
@@ -101,21 +118,119 @@ func Normalize(body []byte, extra ...string) []byte {
 	return replaceExceptBeforeTagClose(re, body)
 }
 
-// replaceExceptBeforeTagClose is ReplaceAll with one exception: a match
-// immediately followed by '>' is left untouched. Found against a real
-// wordlist: a fuzzed word that happens to BE a valid HTML tag name ("html",
-// "body") collides with the page's own structural tags — "<html>" and
-// "</html>" both contain the bare word "html" immediately followed by '>'
-// (true of any opening OR closing tag, since "<tag>" and "</tag>" both end
-// exactly that way), and redacting it there corrupts the document's own
-// outermost structure rather than an echoed path, producing a hash that
-// diverges from the baseline only for that one candidate word. A genuine
-// "cannot find /X" echo is never itself immediately followed by '>' (that
-// context is specific to being inside a tag), so this exclusion costs
-// nothing for real echo redaction while closing off an entire class of
-// collision. Go's regexp has no negative-lookahead to express this
-// directly, so matches are found first and selectively applied instead of
-// using ReplaceAll's single pass.
+// redactionMatches reproduces, without compiling anything per call, what
+// one combined regex "(?i)\bneedle1\b|\bneedle2\b|...|volatile" finds:
+// scanning left to right, the match that starts earliest wins; at the same
+// start, the needles win over the volatile pattern, in the order given (a
+// regex alternation's leftmost-first rule); matches never overlap. Needles
+// are found by a case-insensitive byte search with the same ASCII
+// word-boundary rule as \b; the volatile pattern uses its one compiled
+// regex. This was the hot path: compiling a regex for every response was
+// 23% of CPU and 84% of all memory allocated during a soft-404 scan.
+func redactionMatches(body []byte, needles []string) [][2]int {
+	lower := asciiLower(body)
+	occ := make([][]int, len(needles)) // start offsets of each needle that pass the boundary rule
+	for i, n := range needles {
+		ln := []byte(strings.ToLower(n))
+		wordStart, wordEnd := isWordByte(n[0]), isWordByte(n[len(n)-1])
+		for from := 0; from <= len(lower)-len(ln); {
+			j := bytes.Index(lower[from:], ln)
+			if j < 0 {
+				break
+			}
+			st, en := from+j, from+j+len(ln)
+			if (!wordStart || st == 0 || !isWordByte(body[st-1])) && (!wordEnd || en == len(body) || !isWordByte(body[en])) {
+				occ[i] = append(occ[i], st)
+			}
+			from = st + 1
+		}
+	}
+	vol := volatileRe.FindAllIndex(body, -1)
+	vi := 0
+	// nextVol returns the leftmost volatile match starting at or after
+	// from. When a needle match ended inside a volatile match (they
+	// overlapped), the regex would have resumed scanning there, so the rest
+	// of that span is scanned again.
+	nextVol := func(from int) (int, int, bool) {
+		for vi < len(vol) && vol[vi][1] <= from {
+			vi++
+		}
+		if vi < len(vol) && vol[vi][0] < from {
+			if loc := volatileRe.FindIndex(body[from:vol[vi][1]]); loc != nil {
+				return from + loc[0], from + loc[1], true
+			}
+			vi++
+		}
+		if vi < len(vol) {
+			return vol[vi][0], vol[vi][1], true
+		}
+		return 0, 0, false
+	}
+	idx := make([]int, len(needles))
+	var out [][2]int
+	for pos := 0; pos < len(body); {
+		best, bestEnd := -1, 0
+		for i := range needles {
+			for idx[i] < len(occ[i]) && occ[i][idx[i]] < pos {
+				idx[i]++
+			}
+			if idx[i] < len(occ[i]) && (best < 0 || occ[i][idx[i]] < best) {
+				best, bestEnd = occ[i][idx[i]], occ[i][idx[i]]+len(needles[i])
+			}
+		}
+		if vs, ve, ok := nextVol(pos); ok && (best < 0 || vs < best) {
+			best, bestEnd = vs, ve
+		}
+		if best < 0 {
+			break
+		}
+		out = append(out, [2]int{best, bestEnd})
+		pos = bestEnd
+	}
+	return out
+}
+
+// applyRedactions replaces each match with "~", except a match directly
+// followed by '>' (see replaceExceptBeforeTagClose).
+func applyRedactions(body []byte, matches [][2]int) []byte {
+	if len(matches) == 0 {
+		return body
+	}
+	out := make([]byte, 0, len(body))
+	last := 0
+	for _, m := range matches {
+		if m[1] < len(body) && body[m[1]] == '>' {
+			continue
+		}
+		out = append(out, body[last:m[0]]...)
+		out = append(out, '~')
+		last = m[1]
+	}
+	return append(out, body[last:]...)
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// asciiLower lowercases ASCII letters only, so byte offsets stay the same
+// as in the original.
+func asciiLower(b []byte) []byte {
+	out := make([]byte, len(b))
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		out[i] = c
+	}
+	return out
+}
+
 func replaceExceptBeforeTagClose(re *regexp.Regexp, body []byte) []byte {
 	matches := re.FindAllIndex(body, -1)
 	if matches == nil {

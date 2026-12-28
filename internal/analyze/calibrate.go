@@ -94,6 +94,13 @@ type Signature struct {
 	rawBody    []byte
 	probeToken string
 	probeSeg   string
+	// rawHash is SimHash(rawBody, probeToken, probeSeg), and rawLower is
+	// rawBody lowercased (ASCII). Together they let Classify's symmetric
+	// pass skip re-hashing this variant when the candidate's word does not
+	// occur in it — then redacting that word changes nothing, and the
+	// result is exactly rawHash.
+	rawHash  uint64
+	rawLower []byte
 }
 
 // maxTemplateBody caps the representative probe body stored per signature.
@@ -178,6 +185,11 @@ func (c *Calibrator) Learn(baseDir string, probes []Probe) *Baseline {
 			probeToken: probePath,
 			probeSeg:   p.Token,
 		}
+		sig.rawHash = sig.Hash
+		if len(p.Resp.Body) > maxTemplateBody {
+			sig.rawHash = SimHash(sig.rawBody, probePath, p.Token)
+		}
+		sig.rawLower = asciiLower(sig.rawBody)
 		key := fmt.Sprintf("%d:%d", sig.Status, sig.Size)
 		seen[key] = sig // last one wins per bucket; shape compared via Hamming at classify time
 	}
@@ -284,12 +296,21 @@ func (c *Calibrator) Classify(baseDir, path string, resp engine.Response) Verdic
 	// for the dominant remaining false-positive class found in the
 	// head-to-head comparison against ffuf/katana on a real wordlist.
 	echoedSeg := lastSegment(echoed)
-	candCapped := SimHash(capBytes(resp.Body, maxTemplateBody), echoed, echoedSeg)
+	// Under the template cap the capped body IS the body, and the hash was
+	// just computed with the same redactions.
+	candCapped := hash
+	if len(resp.Body) > maxTemplateBody {
+		candCapped = SimHash(capBytes(resp.Body, maxTemplateBody), echoed, echoedSeg)
+	}
+	needles := lowerNeedles(echoed, echoedSeg)
 	for _, sig := range b.Signatures {
 		if sig.Status != resp.Status || len(sig.rawBody) == 0 {
 			continue
 		}
-		baseAdj := SimHash(sig.rawBody, sig.probeToken, sig.probeSeg, echoed, echoedSeg)
+		baseAdj := sig.rawHash
+		if needles == nil || containsAny(sig.rawLower, needles) {
+			baseAdj = SimHash(sig.rawBody, sig.probeToken, sig.probeSeg, echoed, echoedSeg)
+		}
 		if Hamming(baseAdj, candCapped) <= simThreshold {
 			return Verdict{Interesting: false, Reason: fmt.Sprintf("matches soft-404 baseline after symmetric redaction (status %d, shape dist %d) — candidate word collided with template chrome", sig.Status, Hamming(baseAdj, candCapped)), ClusterKey: hash}
 		}
@@ -574,4 +595,34 @@ func tokenSet(body []byte, extra ...string) map[string]struct{} {
 	}
 	flush(len(norm))
 	return out
+}
+
+// lowerNeedles returns the candidate's redaction strings lowercased, or nil
+// when one is not plain ASCII (its matching follows Unicode case folding,
+// so the cheap containment test below would not be exact).
+func lowerNeedles(words ...string) [][]byte {
+	out := make([][]byte, 0, len(words))
+	for _, w := range words {
+		w = strings.TrimSpace(w)
+		if w == "" {
+			continue
+		}
+		if !isASCII(w) {
+			return nil
+		}
+		out = append(out, []byte(strings.ToLower(w)))
+	}
+	return out
+}
+
+// containsAny reports whether any needle occurs in lowered (both already
+// ASCII-lowercased). A needle that does not occur cannot be redacted, so
+// the variant's stored hash is exact.
+func containsAny(lowered []byte, needles [][]byte) bool {
+	for _, n := range needles {
+		if bytes.Contains(lowered, n) {
+			return true
+		}
+	}
+	return false
 }
