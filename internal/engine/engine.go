@@ -229,8 +229,16 @@ type Engine struct {
 	lastThrottle time.Time
 	winStart     time.Time
 	winSent      int64
-	// Throttles counts how many times auto-throttling slowed the scan.
+	// Throttles counts how many times auto-throttling slowed the scan, for
+	// any reason. The three counters below split it by cause, so a message
+	// can say why the scan slowed down.
 	Throttles atomic.Int64
+	// TimeoutSlowdowns: a burst of request timeouts.
+	TimeoutSlowdowns atomic.Int64
+	// RateLimitSlowdowns: the server answered 429 Too Many Requests.
+	RateLimitSlowdowns atomic.Int64
+	// BlockSlowdowns: a caller saw a firewall block page (SlowDown).
+	BlockSlowdowns atomic.Int64
 	// ceiling is the operator's rate (-rate, or SetRate): automatic
 	// recovery after 429s never raises the rate above it. 0 means none.
 	ceiling atomic.Int64
@@ -674,6 +682,7 @@ func (e *Engine) note429(pause time.Duration) {
 	e.lastRaise = now
 	e.okMu.Unlock()
 	e.Throttles.Add(1)
+	e.RateLimitSlowdowns.Add(1)
 	if e.cfg.OnRateLimit != nil {
 		e.cfg.OnRateLimit(target)
 	}
@@ -710,6 +719,7 @@ func (e *Engine) noteTimeout() {
 		return
 	}
 	next := e.halveRateLocked(now)
+	e.TimeoutSlowdowns.Add(1)
 	e.timeoutTimes = nil
 	e.thrMu.Unlock()
 
@@ -751,6 +761,7 @@ func (e *Engine) halveRateLocked(now time.Time) int {
 func (e *Engine) SlowDown(pause time.Duration) int {
 	e.thrMu.Lock()
 	next := e.halveRateLocked(time.Now())
+	e.BlockSlowdowns.Add(1)
 	e.thrMu.Unlock()
 	if pause > 0 {
 		e.triggerBackoff(pause)

@@ -46,6 +46,25 @@ func TestAutoThrottleTriggersOnTimeoutBurst(t *testing.T) {
 	if throttled.Load() == 0 || eng.Throttles.Load() == 0 {
 		t.Errorf("8 timeouts did not trigger a slowdown (callbacks=%d)", throttled.Load())
 	}
+	if eng.TimeoutSlowdowns.Load() == 0 || eng.RateLimitSlowdowns.Load() != 0 || eng.BlockSlowdowns.Load() != 0 {
+		t.Errorf("timeout slowdown counted under the wrong cause: timeout=%d 429=%d block=%d",
+			eng.TimeoutSlowdowns.Load(), eng.RateLimitSlowdowns.Load(), eng.BlockSlowdowns.Load())
+	}
+}
+
+// A firewall block reported through SlowDown is counted as a block, not as
+// the target timing out.
+func TestSlowDownCountsAsBlock(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.RatePerSec = 20
+	eng := New(cfg)
+	if got := eng.SlowDown(0); got != 10 {
+		t.Errorf("SlowDown from 20/s = %d, want 10", got)
+	}
+	if eng.BlockSlowdowns.Load() != 1 || eng.TimeoutSlowdowns.Load() != 0 || eng.Throttles.Load() != 1 {
+		t.Errorf("block=%d timeout=%d total=%d, want 1, 0, 1",
+			eng.BlockSlowdowns.Load(), eng.TimeoutSlowdowns.Load(), eng.Throttles.Load())
+	}
 }
 
 // Optional probes with their own short timeout expire without counting as
@@ -125,6 +144,9 @@ func TestRateLimitSettlesAtAllowedRate(t *testing.T) {
 		if r.Err != nil || r.Status != 200 {
 			t.Fatalf("request ended with status %d err %v; every path should get a real answer", r.Status, r.Err)
 		}
+	}
+	if eng.RateLimitSlowdowns.Load() == 0 || eng.TimeoutSlowdowns.Load() != 0 {
+		t.Errorf("429 slowdown counted under the wrong cause: 429=%d timeout=%d", eng.RateLimitSlowdowns.Load(), eng.TimeoutSlowdowns.Load())
 	}
 	if settled.Load() == 0 || settled.Load() > 50 {
 		t.Errorf("settled rate = %d, want a rate at or below the server's 50/s", settled.Load())

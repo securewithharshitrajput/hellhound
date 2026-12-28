@@ -518,6 +518,7 @@ func (r *Runner) Discover() (int, bool) {
 		o.target, len(r.words), len(r.exts), o.depth, o.concurrency)
 
 	start := time.Now()
+	sentBefore, backoffsBefore := r.eng.Sent.Load(), r.eng.Backoffs.Load()
 	results, err := r.disc.Run(r.scanCtx, "/")
 	ui.Clear()
 	if err != nil {
@@ -536,8 +537,8 @@ func (r *Runner) Discover() (int, bool) {
 		if timedOut {
 			why = fmt.Sprintf("reached -max-time %s", o.maxTime)
 		}
-		ui.Printf("hellhound: %s after %s, sent %d requests — showing partial results below\n",
-			why, time.Since(start).Round(time.Millisecond), r.eng.Sent.Load())
+		ui.Printf("hellhound: %s after %s, %s — showing partial results below\n",
+			why, time.Since(start).Round(time.Millisecond), sentSummary(r.eng.Sent.Load()-sentBefore, r.eng.Sent.Load()))
 		if o.resumeFile != "" && !r.stateFailed {
 			ui.Printf("hellhound: progress is saved in %s — run the same command again to continue where it stopped\n", o.resumeFile)
 		} else if o.resumeFile == "" {
@@ -548,11 +549,11 @@ func (r *Runner) Discover() (int, bool) {
 		if o.resumeFile != "" {
 			os.Remove(o.resumeFile) // finished: nothing left to resume
 		}
-		ui.Printf("hellhound: done in %s, sent %d requests (%d backoff pauses)\n\n",
-			time.Since(start).Round(time.Millisecond), r.eng.Sent.Load(), r.eng.Backoffs.Load())
+		ui.Printf("hellhound: done in %s, %s (%d backoff pauses)\n\n",
+			time.Since(start).Round(time.Millisecond), sentSummary(r.eng.Sent.Load()-sentBefore, r.eng.Sent.Load()), r.eng.Backoffs.Load()-backoffsBefore)
 	}
-	if n := r.eng.Throttles.Load(); n > 0 {
-		ui.Printf("hellhound: slowed down %d time(s) because the target was timing out; finished at %d request(s)/sec\n", n, r.eng.RatePerSec())
+	if line := slowdownSummary(r.eng.TimeoutSlowdowns.Load(), r.eng.RateLimitSlowdowns.Load(), r.eng.BlockSlowdowns.Load(), r.eng.RatePerSec()); line != "" {
+		ui.Printf("hellhound: %s\n", line)
 	}
 
 	if r.disc.Blocked() {
@@ -609,6 +610,7 @@ func (r *Runner) Security() {
 		ui.Println("hellhound: security checks skipped: the session has expired, so they would run logged out")
 		return
 	}
+	start := time.Now()
 	allResults := append([]discover.Result{}, r.results...)
 	allResults = append(allResults, discover.AsResults(r.crawlResults)...)
 	found := runSecurityScans(r.ctx, r.eng, r.o.baseURL, allResults, r.rootSens, r.interrupted)
@@ -616,6 +618,10 @@ func (r *Runner) Security() {
 	found = append(found, discover.ClassifySourceMaps(r.crawlStats.SourceMaps)...)
 	found = append(found, r.techChecks()...)
 	r.rep.SecurityFindings = report.CleanFindings(found)
+	// Counted here, after the crawl's form, source-map and technology
+	// findings are added and duplicates removed, so the number matches the
+	// [security] list printed below it.
+	ui.Printf("hellhound: security checks done in %s — %d finding(s)\n", time.Since(start).Round(time.Millisecond), len(r.rep.SecurityFindings))
 }
 
 // Report prints the findings and runs the phases that follow them (API
@@ -669,4 +675,47 @@ func (r *Runner) Finish() int {
 		return 130
 	}
 	return 0
+}
+
+// sentSummary describes the requests a phase sent. The engine counts every
+// request of the run (mining, crawl, scan), so a phase that took one second
+// would otherwise appear to have sent the whole run's requests in it.
+func sentSummary(phase, total int64) string {
+	if phase == total {
+		return fmt.Sprintf("sent %d requests", phase)
+	}
+	return fmt.Sprintf("sent %d requests, %d in the whole run", phase, total)
+}
+
+// slowdownSummary says how often and why the scan slowed itself down, or ""
+// when it never did. rate is the request rate the scan finished at.
+func slowdownSummary(timeouts, rateLimits, blocks int64, rate int) string {
+	type cause struct {
+		n   int64
+		why string
+	}
+	var causes []cause
+	for _, c := range []cause{
+		{timeouts, "the target was timing out"},
+		{rateLimits, "the target answered 429 Too Many Requests"},
+		{blocks, "the target's firewall was blocking requests"},
+	} {
+		if c.n > 0 {
+			causes = append(causes, c)
+		}
+	}
+	if len(causes) == 0 {
+		return ""
+	}
+	total := int64(0)
+	parts := make([]string, len(causes))
+	for i, c := range causes {
+		total += c.n
+		parts[i] = fmt.Sprintf("%d because %s", c.n, c.why)
+	}
+	why := "because " + causes[0].why
+	if len(causes) > 1 {
+		why = "(" + strings.Join(parts, ", ") + ")"
+	}
+	return fmt.Sprintf("slowed down %d time(s) %s; finished at %d request(s)/sec", total, why, rate)
 }

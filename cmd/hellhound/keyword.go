@@ -68,13 +68,14 @@ func runKeywordMode(ctx context.Context, eng *engine.Engine, t discover.Template
 	ui.Printf("hellhound: FUZZ mode — calibrating, then fuzzing the %s with %s (%s)...\n",
 		strings.Join(where, " + "), workload(lists, mode), mode)
 	start := time.Now()
+	sentBefore, backoffsBefore := eng.Sent.Load(), eng.Backoffs.Load()
 	results, err := discover.KeywordFuzzMulti(ctx, eng, t, lists, mode, opts)
 	ui.Clear()
 	if err != nil {
 		ui.Printf("hellhound: error: %v\n", err)
 		return 1
 	}
-	ui.Printf("hellhound: done in %s, sent %d requests (%d backoff pauses)\n\n", time.Since(start).Round(time.Millisecond), eng.Sent.Load(), eng.Backoffs.Load())
+	ui.Printf("hellhound: done in %s, %s (%d backoff pauses)\n\n", time.Since(start).Round(time.Millisecond), sentSummary(eng.Sent.Load()-sentBefore, eng.Sent.Load()), eng.Backoffs.Load()-backoffsBefore)
 	rep := report.Build(target, results)
 	if em.text() {
 		report.WriteSummary(os.Stdout, rep)

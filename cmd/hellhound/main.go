@@ -129,7 +129,6 @@ func main() {
 // captured run, so Ctrl+C still yields a security section without the tool
 // continuing to touch a target the user asked it to stop on.
 func runSecurityScans(ctx context.Context, eng *engine.Engine, baseURL string, results []discover.Result, rootSens []discover.SecurityFinding, passiveOnly bool) []discover.SecurityFinding {
-	start := time.Now()
 	if passiveOnly {
 		ui.Printf("\nhellhound: interrupted — running only the security checks that need no further requests (dir listings, info-disclosure headers); sensitive files were checked at the root before fuzzing\n")
 	} else {
@@ -142,7 +141,6 @@ func runSecurityScans(ctx context.Context, eng *engine.Engine, baseURL string, r
 	findings = append(findings, discover.ClassifyDirListings(results)...)
 	findings = append(findings, discover.CaptureInfoDisclosure(results)...)
 	if passiveOnly {
-		ui.Printf("hellhound: security checks done in %s — %d finding(s)\n", time.Since(start).Round(time.Millisecond), len(findings))
 		return findings
 	}
 
@@ -180,8 +178,6 @@ func runSecurityScans(ctx context.Context, eng *engine.Engine, baseURL string, r
 
 	// 8) Test/staging/backup copies of the site (/test/, /staging/, /old/).
 	findings = append(findings, discover.ScanExposedCopies(ctx, eng, baseURL, results)...)
-
-	ui.Printf("hellhound: security checks done in %s — %d finding(s)\n", time.Since(start).Round(time.Millisecond), len(findings))
 	return findings
 }
 
