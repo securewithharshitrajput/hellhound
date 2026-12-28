@@ -1,0 +1,51 @@
+# Release builds: static binaries for every supported platform, packed with
+# the README and licence, plus a SHA-256 checksum file.
+#
+#   goreleaser check                      # validate this file
+#   goreleaser release --snapshot --clean # build everything locally into dist/
+#
+# Releases run from .github/workflows/release.yml when a v* tag is pushed.
+version: 2
+
+project_name: hellhound
+
+builds:
+  - id: hellhound
+    main: ./cmd/hellhound
+    binary: hellhound
+    env:
+      - CGO_ENABLED=0
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags: [-s -w]
+    mod_timestamp: "{{ .CommitTimestamp }}" # reproducible: same commit, same bytes
+
+archives:
+  - id: hellhound
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    wrap_in_directory: true
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - README.md
+      - LICENSE
+
+checksum:
+  name_template: SHA256SUMS
+  algorithm: sha256
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-snapshot"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+
+release:
+  name_template: "hellhound {{ .Tag }}"

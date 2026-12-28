@@ -1,0 +1,107 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (Go ${{ matrix.go }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest Go that go.mod allows, and the current release.
+        go: ["1.21", "stable"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: gofmt
+        if: matrix.go == 'stable'
+        run: |
+          out="$(gofmt -l .)"
+          if [ -n "$out" ]; then
+            echo "Not gofmt-formatted:"; echo "$out"; exit 1
+          fi
+
+      - name: Vet the test server
+        if: matrix.go == 'stable'
+        working-directory: testserver
+        run: go vet ./...
+
+      # Tests that drive a real browser use the runner's Chrome and skip
+      # where there is none.
+      - name: Test (race detector)
+        run: go test -race -count=1 ./...
+
+      - name: Fuzz smoke test
+        if: matrix.go == 'stable'
+        run: |
+          set -e
+          run() { go test "$1" -run='^$' -fuzz="^$2\$" -fuzztime=10s; }
+          run ./internal/analyze  FuzzNormalizeMatchesRegex
+          run ./internal/analyze  FuzzVolatileMatchesRegex
+          run ./internal/analyze  FuzzClassify
+          run ./internal/cdp      FuzzWSFraming
+          run ./internal/cdp      FuzzJSONRPC
+          run ./internal/auth     FuzzParse
+          run ./internal/tech     FuzzRulesLoader
+          run ./internal/discover FuzzSourceMap
+          run ./internal/discover FuzzParseOpenAPI
+          run ./internal/discover FuzzParseGraphQLIntrospection
+          run ./internal/discover FuzzExtractLinks
+          run ./internal/report   FuzzClean
+          run ./internal/scope    FuzzScope
+          run ./internal/wordlist FuzzFromJS
+
+      - name: The binary runs
+        run: |
+          go build -o /tmp/hellhound ./cmd/hellhound
+          /tmp/hellhound -version
+          /tmp/hellhound -no-banner || test $? -eq 2 # 2: usage error, no -u given
+
+  cross-compile:
+    name: build ${{ matrix.goos }}/${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        goos: [linux, darwin, windows]
+        goarch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Build
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          go build -trimpath -o /dev/null ./cmd/hellhound
+          go vet ./...
+
+  release-config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          version: "~> v2"
+          args: check

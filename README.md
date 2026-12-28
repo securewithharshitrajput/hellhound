@@ -14,7 +14,8 @@
 
 [![Go Version](https://img.shields.io/badge/Go-1.21%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-100%2B%20passing-brightgreen)](#testing)
+[![CI](https://github.com/securewithharshitrajput/hellhound/actions/workflows/ci.yml/badge.svg)](https://github.com/securewithharshitrajput/hellhound/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/tests-300%2B%20passing-brightgreen)](#testing)
 [![Fuzz Tested](https://img.shields.io/badge/fuzz--tested-yes-blueviolet)](#testing)
 [![Status: authorized testing only](https://img.shields.io/badge/use-authorized%20testing%20only-critical)](#legal--ethics)
 
@@ -46,28 +47,30 @@ Pure brute force (ffuf) and pure crawling (katana) both treat every endpoint the
 
 ## Benchmark: hellhound vs ffuf vs katana
 
-Measured, not claimed. `go run ./bench` starts six local sites with a known ground truth and runs all three tools against them — same wordlist for every fuzzer (SecLists `common.txt`, 4,751 words), each with the flags its own docs recommend (ffuf `-ac -recursion -recursion-depth 2`, katana `-d 3 -jc -kf all`, hellhound `-crawl -depth 2`). Requests are counted by the sites themselves. The figures below are the run saved in [`bench/RESULTS.md`](bench/RESULTS.md); ffuf's calibration uses random probes, so its numbers shift slightly from run to run (e.g. 2–3/13 on rate-limited, 1–2/3 on api-multi).
+Measured, not claimed. `go run ./bench` starts eight local sites with a known ground truth and runs all three tools against them — same wordlist for every fuzzer (SecLists `common.txt`, 4,751 words), each with the flags its own docs recommend (ffuf `-ac -recursion -recursion-depth 2`, katana `-d 3 -jc -kf all`, and `-hl` headless on spa-deep; hellhound `-crawl -depth 2`, plus `-render` on spa-deep and `-auth-profile -session` on auth-app, where ffuf and katana get the same session cookie). Requests, writes and logouts are counted by the sites themselves. The figures below are the run saved in [`bench/RESULTS.md`](bench/RESULTS.md); ffuf's calibration uses random probes, so its numbers shift slightly from run to run (e.g. 2–3/13 on rate-limited, 6–7/7 on soft-404, 2–3/3 on api-multi).
 
 | Site | What makes it hard | ffuf | katana | **hellhound** |
 |---|---|---|---|---|
 | classic | hard 404s, leaked `.env`/`.git`, directory listings, a test copy | 13/13 · 23,766 req · 0.6s | 1/13 | **13/13 · 15,189 req · 0.2s** |
-| soft-404 | every unknown path is a 200 page whose size changes every time | 7/7 · **3,605 false positives** · 0.2s | 1/7 | **7/7 · 0 false positives** · 0.5s |
+| soft-404 | every unknown path is a 200 page whose size changes every time | 6/7 · **3,643 false positives** · 0.2s | 1/7 | **7/7 · 0 false positives · 0.2s** |
 | spa | catch-all app shell; endpoints only in JS, `robots.txt`, sitemap, headers | 4/11 | 5/11 | **11/11** |
 | rate-limited | the classic site behind a 40 req/s limit answering 429 | 3/13 | 1/13 | **13/13** (7 min — the limit allows no faster) |
 | api-params | `/api/user?id=FUZZ`; misses are 200 JSON with a random id and timestamp | 4/4 | — | 4/4 (tie) |
-| api-multi | `/api/access?u=FUZZ&r=FUZZ2`, only specific pairs valid, random-JSON misses | 2/3 · **179 false positives** | — | **3/3 · 0 false positives** |
+| api-multi | `/api/access?u=FUZZ&r=FUZZ2`, only specific pairs valid, random-JSON misses | 2/3 · **183 false positives** | — | **3/3 · 0 false positives** |
+| spa-deep | bundled SPA: lazy chunks, an exposed source map, API calls built at run time, GraphQL, a WebSocket, and writes a scanner must not send | 1/15 | 4/15 · **sent 2 writes** | **15/15 · 0 writes** |
+| auth-app | everything behind a login with a sliding session cookie; `/logout` linked from the home page | 11/11 · **12,199 false positives** | 0/11 · **logged itself out** | **11/11 · 0 false positives · stayed logged in** |
 
-On the classic site hellhound also classifies what it found — 5 sensitive files, 2 directory listings, the exposed site copy and a password form posting over HTTP. ffuf and katana report URLs only.
+On the classic site hellhound also classifies what it found — 5 sensitive files, 2 directory listings, the exposed site copy and a password form posting over HTTP; on spa-deep it reports the exposed source map. ffuf and katana report URLs only.
 
 Raw speed, plain 404 server, 30,000 words, no recursion: hellhound ≈ 90,000 req/s, ffuf ≈ 47,000 req/s.
 
-Where they are still ahead: ffuf's console can change any filter mid-scan (hellhound's pauses, re-rates and promotes filtered clusters); katana's browser clicks through pages and submits POST/JS-driven forms, which hellhound's `-render` never does by design (it blocks every write the page attempts); katana can log in by itself from a username and password, where hellhound takes the session you give it; and katana ships thousands of technology signatures where hellhound's built-in pack has 35 (load a Wappalyzer-format rules directory with `-tech-rules` for more). On the soft-404 site hellhound takes 0.5s to ffuf's 0.2s — ffuf is faster only because it filters nothing (3,605 false positives); hellhound took 4.6s before a per-response regex compile was removed.
+Where they are still ahead: ffuf's console can change any filter mid-scan (hellhound's pauses, re-rates and promotes filtered clusters); katana's browser clicks through pages and submits POST/JS-driven forms, which hellhound's `-render` never does by design (it blocks every write the page attempts); katana can log in by itself from a username and password, where hellhound takes the session you give it; and katana ships thousands of technology signatures where hellhound's built-in pack has 35 (load a Wappalyzer-format rules directory with `-tech-rules` for more). On the soft-404 site hellhound now matches ffuf's 0.2s while filtering all 3,643 of the pages ffuf reports; it took 4.6s before a per-response regex compile was removed, and 0.5s before the not-found token matcher was rewritten without regular expressions.
 
 ## How calibration actually works
 
 Before Hellhound ever fuzzes a directory, it sends a handful of requests for paths that are almost certainly fake — then fingerprints the response (status code + a SimHash of the body, with the requested path itself redacted so an echoed-back "not found: /your-guess" page doesn't look unique every time). Every real candidate gets compared against that learned baseline. Only genuine deviations get reported.
 
-- **Pages that change on every request** (random recommendations, request ids, timestamps) switch that directory to a vocabulary model: a response made of the not-found page's own words is a miss.
+- **Pages that change on every request** (random recommendations, request ids, timestamps) switch that directory to a vocabulary model: a response made of the not-found page's own words is a miss. hellhound keeps sampling until two batches of probes in a row teach it no new word (at most 30 more requests), and a subdirectory whose not-found pages are the site's own also takes the site's vocabulary, so a not-found page that happens to show words one directory's sample missed is still recognised. A directory with a different not-found page keeps only its own words.
 - **JSON answers are compared by structure.** An API miss such as `{"error":"user 55 not found","request_id":"9f3a…","ts":"…"}` has the same keys every time and some values that never change; a hit has other keys, or the same keys with a different fixed value (`{"found":true}` against `{"found":false}`).
 - **Recursion only goes into real directories.** A `/x` → `/x/` redirect or a real index at `/x/` gets a full pass. A plain page gets a ~110-word sample of common child names first (so Flask-style `/admin` + `/admin/users` is still found) and a full pass only if the sample hits.
 - **A directory that lists its own files is read, not guessed.** Every entry of the listing is checked (including names no wordlist has) and no wordlist pass runs there.
@@ -106,6 +109,8 @@ hellhound -u http://target.tld
 ```
 
 **Prebuilt binaries (no Go needed):** every tagged version has archives for Linux, macOS and Windows (amd64 and arm64) with a `SHA256SUMS` file on the [Releases page](https://github.com/securewithharshitrajput/hellhound/releases). Download, verify the checksum, unpack, and put `hellhound` on your `PATH`.
+
+Release archives are built by [GoReleaser](https://goreleaser.com) from [`.goreleaser.yaml`](.goreleaser.yaml): static binaries (`CGO_ENABLED=0`), so they run on any machine of that OS and architecture with nothing else installed. To build them all locally: `goreleaser release --snapshot --clean` (output in `dist/`).
 
 **From source:**
 
@@ -353,19 +358,22 @@ Hellhound also refuses to "scan" a target it cannot reach: an unreachable host o
 
 This isn't "it compiled, ship it." The analyzer and engine were deliberately put through conditions that find real bugs, not just happy paths:
 
-- **Fuzz testing** (`go test -fuzz`) on the core normalizer, calibrator, and OpenAPI/GraphQL parsers — millions of executions against adversarial and malformed input, including invalid UTF-8 (which did crash an earlier version — fixed and locked in with a regression test)
-- **Race detector** (`-race`) on every test, including the concurrent worker pool and backoff/pause logic
-- **Real blackhole/timeout targets** — verified the tool doesn't silently hang for minutes against an unresponsive host (found and fixed a sequential-probing bug that did exactly that)
-- **WAF/deny-page and redirect-everything targets** — verified calibration suppresses the noise instead of flooding the report
-- **50,000-word stress test** against a live server — found and fixed a ~0.1% false-positive edge case in redaction ordering
-- **Goroutine leak checks** across repeated scans
+- **Fuzz testing** (`go test -fuzz`): 22 targets over everything that parses what a target or a file controls. They cover the normalizer and calibrator, the OpenAPI and GraphQL parsers, link extraction, source maps and chunk tables, the DevTools WebSocket framing and JSON-RPC dispatch, Wappalyzer-format rule files and auth profiles. That is millions of runs against malformed input, including invalid UTF-8. Every bug the fuzzer has found stays as a regression case: a crash on invalid UTF-8, and an auth profile that accepted a control character no request can carry.
+- **Differential fuzzing**: the fast paths are checked against the simple code they replace. The hand-written token matcher and byte-search redaction must produce exactly what one combined regular expression produces, on any input.
+- **Race detector** (`-race`) on every test, including the concurrent worker pool, the backoff/pause logic and the session-expiry guard.
+- **A real browser**: `-render` is tested end to end against a local single-page app with real Chrome. Every endpoint is found and not one write reaches the server. Chrome must not outlive a timeout, a cancelled scan, a failed report or the death of hellhound itself.
+- **Real blackhole/timeout targets**: the tool must not silently hang for minutes against an unresponsive host. Testing found and fixed a sequential-probing bug that did exactly that.
+- **WAF/deny-page and redirect-everything targets**: calibration must suppress the noise instead of flooding the report.
+- **50,000-word stress test** against a live server, which found and fixed a ~0.1% false-positive edge case in redaction ordering.
+- **Goroutine leak checks** across repeated scans, cancelled scans, a session that expired, and a crawl stopped mid-render.
+- **Golden outputs**: every output format of a fixed set of scans is compared byte for byte before each change lands.
 
-261 tests and fuzz targets passing (every Tier-A detector carries fingerprint, false-positive-rejection and catch-all-target regression tests, plus fuzzing of everything that parses target-controlled bodies and headers), `go vet` and `gofmt` clean, zero known crashes.
+Over 300 tests and 22 fuzz targets pass. Every Tier-A detector carries fingerprint, false-positive-rejection and catch-all-target regression tests. `go vet` and `gofmt` are clean on Linux, macOS and Windows. CI ([`ci.yml`](.github/workflows/ci.yml)) runs all of it on the oldest supported Go (1.21) and the current release, cross-compiles all six release targets, and checks the release configuration.
 
 ```bash
 go test ./...
 go test ./... -race
-go test ./internal/analyze/ -fuzz FuzzSimHash -fuzztime 30s
+go test ./internal/analyze/ -fuzz FuzzNormalizeMatchesRegex -fuzztime 30s
 ```
 
 ---
