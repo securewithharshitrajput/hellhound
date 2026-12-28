@@ -226,3 +226,30 @@ export const flags = () => fetch("/api/internal/flags");`
 		}
 	}
 }
+
+// The same URL called as a GraphQL query (sent) and a mutation (blocked)
+// is two API calls, whichever the browser reported first.
+func TestCrawlKeepsQueryAndBlockedMutationApart(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, "<html><body>app</body></html>")
+	}))
+	defer srv.Close()
+	for _, order := range [][]BrowserRequest{
+		{{URL: srv.URL + "/graphql", Method: "POST", Type: "Fetch", GraphQL: "query", Status: 200}, {URL: srv.URL + "/graphql", Method: "POST", Type: "Fetch", GraphQL: "mutation", Blocked: true}},
+		{{URL: srv.URL + "/graphql", Method: "POST", Type: "Fetch", GraphQL: "mutation", Blocked: true}, {URL: srv.URL + "/graphql", Method: "POST", Type: "Fetch", GraphQL: "query", Status: 200}},
+	} {
+		reqs := order
+		render := func(ctx context.Context, pageURL string) (Rendered, error) {
+			return Rendered{DOM: []byte("<html><body>app</body></html>"), Requests: reqs}, nil
+		}
+		_, stats := CrawlOpts(context.Background(), testEngine(), srv.URL, CrawlConfig{MaxDepth: 1, MaxPages: 5, Render: render})
+		var got []string
+		for _, a := range stats.APICalls {
+			got = append(got, fmt.Sprint(a.GraphQL, a.Blocked))
+		}
+		if len(stats.APICalls) != 2 {
+			t.Errorf("order %v: api calls %v", order[0].GraphQL, got)
+		}
+	}
+}

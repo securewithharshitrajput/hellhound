@@ -362,7 +362,9 @@ func CrawlOpts(ctx context.Context, eng *engine.Engine, target string, cfg Crawl
 							continue
 						}
 						if apiTypes[br.Type] || br.GraphQL != "" || br.Blocked {
-							if k := br.Method + " " + br.URL; !seenAPI[k] {
+							// A GraphQL query and a blocked mutation to the same URL
+							// are different calls.
+							if k := fmt.Sprint(br.Method, " ", br.URL, " ", br.GraphQL, " ", br.Blocked); !seenAPI[k] {
 								seenAPI[k] = true
 								stats.APICalls = append(stats.APICalls, br)
 							}

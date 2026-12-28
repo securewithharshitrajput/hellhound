@@ -345,9 +345,7 @@ func (s *session) run(ctx context.Context, rawURL string) (Result, error) {
 		}
 	}
 	res.Links = sortedKeys(links)
-	s.mu.Lock()
-	res.Requests = append([]Request(nil), s.reqs...)
-	s.mu.Unlock()
+	res.Requests = s.requests()
 	return res, nil
 }
 
@@ -385,6 +383,9 @@ func (s *session) handle(ctx context.Context, e cdp.Event) {
 	case "Fetch.requestPaused":
 		var ev struct {
 			RequestID string `json:"requestId"`
+			// NetworkID is the same request's id in the Network domain: it
+			// ties this decision to that request's other events.
+			NetworkID string `json:"networkId"`
 			Request   struct {
 				URL      string `json:"url"`
 				Method   string `json:"method"`
@@ -397,12 +398,12 @@ func (s *session) handle(ctx context.Context, e cdp.Event) {
 		}
 		allow, gql := s.allowed(ev.Request.URL, ev.Request.Method, ev.Request.PostData)
 		if !allow {
-			s.record(Request{URL: ev.Request.URL, Method: ev.Request.Method, Type: ev.ResourceType, Blocked: true, GraphQL: gql}, "")
+			s.record(Request{URL: ev.Request.URL, Method: ev.Request.Method, Type: ev.ResourceType, Blocked: true, GraphQL: gql}, ev.NetworkID, false)
 			go s.p.Call(ctx, "Fetch.failRequest", map[string]any{"requestId": ev.RequestID, "errorReason": "BlockedByClient"}, nil)
 			return
 		}
 		if gql != "" {
-			s.markGraphQL(ev.Request.URL, gql)
+			s.record(Request{URL: ev.Request.URL, Method: ev.Request.Method, Type: ev.ResourceType, GraphQL: gql}, ev.NetworkID, false)
 		}
 		go s.p.Call(ctx, "Fetch.continueRequest", map[string]any{"requestId": ev.RequestID}, nil)
 	case "Network.requestWillBeSent":
@@ -419,14 +420,14 @@ func (s *session) handle(ctx context.Context, e cdp.Event) {
 			return
 		}
 		_, gql := s.allowed(ev.Request.URL, ev.Request.Method, ev.Request.PostData)
-		s.record(Request{URL: ev.Request.URL, Method: ev.Request.Method, Type: ev.Type, GraphQL: gql}, ev.RequestID)
+		s.record(Request{URL: ev.Request.URL, Method: ev.Request.Method, Type: ev.Type, GraphQL: gql}, ev.RequestID, true)
 	case "Network.webSocketCreated":
 		var ev struct {
 			RequestID string `json:"requestId"`
 			URL       string `json:"url"`
 		}
 		if json.Unmarshal(e.Params, &ev) == nil {
-			s.record(Request{URL: ev.URL, Method: "GET", Type: "WebSocket"}, "")
+			s.record(Request{URL: ev.URL, Method: "GET", Type: "WebSocket"}, "", false)
 		}
 	case "Network.responseReceived":
 		var ev struct {
@@ -456,34 +457,24 @@ func (s *session) handle(ctx context.Context, e cdp.Event) {
 	}
 }
 
-// record logs a request (deduplicated by method, URL and blocked state).
-func (s *session) record(r Request, requestID string) {
+// record logs a request. The events of one request (sent, intercepted,
+// answered) share Chrome's request id and are merged by it; different
+// requests are listed once per method, URL, GraphQL operation type and
+// blocked state. inflight marks a request the page is now waiting for.
+func (s *session) record(r Request, requestID string, inflight bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.lastNet = time.Now()
-	if requestID != "" {
+	if requestID != "" && inflight {
 		s.inflight[requestID] = true
 	}
 	r.Route = s.route
 	if u, err := url.Parse(r.URL); err == nil && u.Hostname() != "" && s.c.hostRE != nil && !s.c.hostRE.MatchString(strings.ToLower(u.Hostname())) {
 		r.Blocked = true // another host: it resolves nowhere, so it never leaves
 	}
-	for i := range s.reqs {
-		// The same request is seen twice — when the page sends it and when
-		// interception decides on it — and a blocked request stays blocked.
-		// A GraphQL query and a mutation to the same URL stay apart: one is
-		// sent, the other blocked.
-		if q := &s.reqs[i]; q.URL == r.URL && q.Method == r.Method && (q.GraphQL == r.GraphQL || q.GraphQL == "" || r.GraphQL == "") {
-			if requestID != "" {
-				s.byID[requestID] = i
-			}
-			if q.GraphQL == "" {
-				q.GraphQL = r.GraphQL
-			}
-			q.Blocked = q.Blocked || r.Blocked
-			if q.Type == "" || q.Type == "Other" {
-				q.Type = r.Type
-			}
+	if requestID != "" {
+		if i, ok := s.byID[requestID]; ok {
+			s.merge(i, r)
 			return
 		}
 	}
@@ -496,14 +487,43 @@ func (s *session) record(r Request, requestID string) {
 	}
 }
 
-func (s *session) markGraphQL(u, op string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i := range s.reqs {
-		if s.reqs[i].URL == u && s.reqs[i].GraphQL == "" {
-			s.reqs[i].GraphQL = op
+// merge folds another event of the same request into its entry.
+func (s *session) merge(i int, r Request) {
+	q := &s.reqs[i]
+	if q.GraphQL == "" || r.GraphQL == "mutation" || r.GraphQL == "subscription" {
+		if r.GraphQL != "" {
+			q.GraphQL = r.GraphQL
 		}
 	}
+	q.Blocked = q.Blocked || r.Blocked // a blocked request stays blocked
+	if q.Type == "" || q.Type == "Other" {
+		q.Type = r.Type
+	}
+}
+
+// requests lists the page's requests, one per method, URL, operation type
+// and blocked state.
+func (s *session) requests() []Request {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	type key struct {
+		url, method, gql string
+		blocked          bool
+	}
+	seen := map[key]int{}
+	var out []Request
+	for _, q := range s.reqs {
+		k := key{q.URL, q.Method, q.GraphQL, q.Blocked}
+		if i, ok := seen[k]; ok {
+			if out[i].Status == 0 {
+				out[i].Status = q.Status
+			}
+			continue
+		}
+		seen[k] = len(out)
+		out = append(out, q)
+	}
+	return out
 }
 
 // allowed decides whether an intercepted request may go out, and names

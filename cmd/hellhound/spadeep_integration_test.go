@@ -72,7 +72,7 @@ func TestSpaDeepRenderedCrawl(t *testing.T) {
 		}
 	}
 	if strings.Join(blocked, ",") == "" || !strings.Contains(strings.Join(blocked, ","), "POST /api/telemetry") || !strings.Contains(strings.Join(blocked, ","), "mutation") {
-		t.Errorf("the page's writes must be recorded as blocked: %v", blocked)
+		t.Errorf("the page's writes must be recorded as blocked: %v\nall calls: %+v", blocked, stats.APICalls)
 	}
 	if n := site.Writes(); n != 0 {
 		t.Errorf("%d write(s) reached the server: %v", n, site.WriteLog())
