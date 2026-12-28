@@ -24,6 +24,8 @@ type JSONFinding struct {
 	Lines  int    `json:"lines"`
 	Depth  int    `json:"depth"`
 	Reason string `json:"reason"`
+	// Calibration is set with -explain-cal.
+	Calibration *JSONCalibration `json:"calibration,omitempty"`
 }
 
 // JSONCluster groups near-duplicate findings under one representative.
@@ -50,6 +52,8 @@ type JSONReport struct {
 	Routes []string `json:"routes,omitempty"`
 	// Passive are archived URLs (-passive) that still answer on the site.
 	Passive []discover.PassiveLive `json:"passive,omitempty"`
+	// Suppressed are the clusters of responses filtered out (-explain-cal).
+	Suppressed []JSONSuppressed `json:"suppressed,omitempty"`
 }
 
 // JSONCrawl is one crawled URL.

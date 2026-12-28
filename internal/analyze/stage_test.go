@@ -32,3 +32,39 @@ func TestVerdictCarriesStructuredStage(t *testing.T) {
 		t.Errorf("uncalibrated: %+v", v)
 	}
 }
+
+func TestExplain(t *testing.T) {
+	cases := []struct {
+		v      Verdict
+		status int
+		want   string
+	}{
+		{Verdict{Stage: StageShape, BaselineStatus: 200, Distance: 3, Threshold: 8}, 200, "same page shape as the status-200 not-found page (distance 3, same-page limit 8)"},
+		{Verdict{Stage: StageNoBaselineMatch, BaselineStatus: 200, Distance: 31, Threshold: 8, JSONDiff: "+id -error"}, 200, "differs from the closest status-200 not-found page (distance 31, same-page limit 8); JSON keys against the not-found answer: +id -error"},
+		{Verdict{Stage: StageNoBaselineMatch}, 403, "no not-found probe answered with status 403"},
+		{Verdict{Stage: StageVocabulary, NovelRatio: 0.1, NovelLimit: 0.25}, 200, "made of the changing not-found page's own words (10% new words, limit 25%)"},
+		{Verdict{Stage: StageNotFoundStatus, Override: "-mc"}, 404, "shown by -mc (calibration: status 404 means not found)"},
+		{Verdict{Stage: StageNoBaselineMatch, Override: "-fc"}, 403, "hidden by -fc (calibration: no not-found probe answered with status 403)"},
+		{Verdict{Stage: StageJSONStructure, BaselineStatus: 200, FixedFields: 1, Override: "promoted"}, 200, "promoted back into the findings by the operator (calibration: same JSON keys as the status-200 not-found answer, and its 1 fixed value(s) match)"},
+	}
+	for _, c := range cases {
+		if got := Explain(c.v, c.status); got != c.want {
+			t.Errorf("Explain(%+v)\n got  %q\n want %q", c.v, got, c.want)
+		}
+	}
+}
+
+func TestJSONDiffOnFinding(t *testing.T) {
+	c := NewCalibrator()
+	c.Learn("/api", jsonProbes(6, func(tok string, i int) string {
+		return fmt.Sprintf(`{"error":"user %s not found","request_id":"%x"}`, tok, i*7919+1<<i)
+	}))
+	v := c.Classify("/api", "/api/7", fakeResp(200, []byte(`{"id":7,"name":"alice"}`)))
+	if !v.Interesting || v.JSONDiff != "+id +name -error -request_id" {
+		t.Errorf("JSONDiff = %q (%+v)", v.JSONDiff, v)
+	}
+	miss := c.Classify("/api", "/api/8", fakeResp(200, []byte(`{"error":"user 8 not found","request_id":"abc"}`)))
+	if miss.Stage != StageJSONStructure || miss.FixedFields != 1 {
+		t.Errorf("miss: %+v", miss)
+	}
+}

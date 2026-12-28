@@ -43,14 +43,15 @@ const (
 // handful of fresh probes — it will not re-hammer an already-struggling
 // target.
 func (d *Discoverer) recalibrateIfDrifted(ctx context.Context, dir string, results []Result, total int) []Result {
-	// Results kept only because of -mc are the operator's explicit choice:
-	// set them aside so they neither trip nor get removed by the checks
-	// below, and add them back at the end.
+	// Results kept only because of -mc, or promoted from a suppressed
+	// cluster in the console, are the operator's explicit choice: set them
+	// aside so they neither trip nor get removed by the checks below, and
+	// add them back at the end.
 	var forcedResults []Result
-	if len(d.opts.MatchCodes) > 0 {
+	if len(d.opts.MatchCodes) > 0 || d.opts.TrackSuppressed {
 		organic := results[:0:0]
 		for _, r := range results {
-			if r.forced {
+			if r.forced && (len(d.opts.MatchCodes) > 0 || r.Verdict.Override == "promoted") {
 				forcedResults = append(forcedResults, r)
 			} else {
 				organic = append(organic, r)

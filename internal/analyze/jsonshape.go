@@ -23,7 +23,9 @@ import (
 // jsonModel describes one group of not-found probes that share a status
 // and a key structure.
 type jsonModel struct {
-	fixed map[string]string // key path -> value identical in every probe
+	status   int
+	skeleton string            // the key structure, as flattenJSON writes it
+	fixed    map[string]string // key path -> value identical in every probe
 }
 
 // maxJSONBody bounds the bodies parsed for structure.
@@ -130,7 +132,13 @@ func buildJSONModels(baseDir string, probes []Probe) map[string]*jsonModel {
 		if g.n < 2 {
 			continue // one sample cannot tell fixed values from changing ones
 		}
-		m := &jsonModel{fixed: map[string]string{}}
+		var status int
+		sk := key
+		if i := strings.IndexByte(key, '|'); i >= 0 {
+			fmt.Sscanf(key[:i], "%d", &status)
+			sk = key[i+1:]
+		}
+		m := &jsonModel{status: status, skeleton: sk, fixed: map[string]string{}}
 		for path, v := range g.values {
 			if !g.varies[path] {
 				m.fixed[path] = v
@@ -145,22 +153,93 @@ func buildJSONModels(baseDir string, probes []Probe) map[string]*jsonModel {
 // not-found answer with the same fixed values. The candidate's word is
 // redacted from both sides, so a word that happens to appear in a fixed
 // value (the word "user" against "user not found") cancels out.
-func (b *Baseline) matchesJSONMiss(status int, body []byte, echoed, seg string) bool {
+func (b *Baseline) matchesJSONMiss(status int, body []byte, echoed, seg string) (bool, int) {
 	if len(b.jsonModels) == 0 {
-		return false
+		return false, 0
 	}
 	sk, vals, ok := flattenJSON(body)
 	if !ok {
-		return false
+		return false, 0
 	}
 	m := b.jsonModels[fmt.Sprintf("%d|%s", status, sk)]
 	if m == nil {
-		return false
+		return false, 0
 	}
 	for path, want := range m.fixed {
 		if redactValue(vals[path], echoed, seg) != redactValue(want, echoed, seg) {
-			return false
+			return false, 0
 		}
 	}
-	return true
+	return true, len(m.fixed)
+}
+
+// jsonDiff describes how a JSON finding's keys differ from the closest
+// learned not-found JSON answer of the same status: "+id +name -error". It
+// is "" when the body is not JSON or no JSON not-found answer was learned.
+func (b *Baseline) jsonDiff(status int, body []byte) string {
+	if len(b.jsonModels) == 0 {
+		return ""
+	}
+	sk, _, ok := flattenJSON(body)
+	if !ok {
+		return ""
+	}
+	cand := skeletonKeys(sk)
+	best, bestN := "", -1
+	for _, m := range b.jsonModels {
+		if m.status != status {
+			continue
+		}
+		base := skeletonKeys(m.skeleton)
+		var parts []string
+		for _, k := range sortedKeys(cand) {
+			if !base[k] {
+				parts = append(parts, "+"+k)
+			}
+		}
+		for _, k := range sortedKeys(base) {
+			if !cand[k] {
+				parts = append(parts, "-"+k)
+			}
+		}
+		if bestN < 0 || len(parts) < bestN {
+			bestN = len(parts)
+			if len(parts) > 8 {
+				parts = append(parts[:8], fmt.Sprintf("(+%d more)", len(parts)-8))
+			}
+			best = strings.Join(parts, " ")
+		}
+	}
+	if bestN == 0 {
+		return "same keys as the not-found answer, different fixed values"
+	}
+	return best
+}
+
+// skeletonKeys turns flattenJSON's structure into readable leaf keys:
+// "$.user.name:string" becomes "user.name"; containers are left out.
+func skeletonKeys(sk string) map[string]bool {
+	out := map[string]bool{}
+	for _, p := range strings.Split(sk, ",") {
+		if p == "" || strings.HasSuffix(p, "{}") || strings.HasSuffix(p, "[]") {
+			continue
+		}
+		if i := strings.LastIndexByte(p, ':'); i >= 0 {
+			p = p[:i]
+		}
+		p = strings.TrimPrefix(strings.TrimPrefix(p, "$"), ".")
+		if p != "" {
+			out[p] = true
+		}
+	}
+	return out
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }

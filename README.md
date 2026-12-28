@@ -239,7 +239,7 @@ The banner at the top is randomized per run (Metasploit-style rotating tips) and
 | `-fc` | — | Never report these status codes: `-fc 404,418`, `-fc 300-399`. Wins over `-mc` |
 | `-fs` | — | Never report responses whose body is exactly this many bytes: `-fs 0,1234` |
 | `-scope` | — | Scope file: the hosts and paths the scan may touch, with `!` exclusions. Enforced on every request (see [Scope](#scope)) |
-| `-resume` | — | State file, saved after every completed directory. If it exists, the scan continues from it (see [Resume](#resume)) |
+| `-resume` | — | State file, saved after every completed directory and every 10 seconds inside one. If it exists, the scan continues from it (see [Resume](#resume)) |
 | `-render` | `false` | With `-crawl`: render each page in a local headless Chrome/Chromium and follow links that only exist after its JavaScript ran (see [Rendering](#rendering)) |
 | `-render-browser` | auto | Path or name of the browser binary for `-render` |
 | `-config` | — | Config file, one `name = value` per line for any flag; the command line overrides it |
@@ -265,6 +265,8 @@ The banner at the top is randomized per run (Metasploit-style rotating tips) and
 | `-show-assets` | `false` | List every static asset found by `-crawl` instead of one summary line |
 | `-show-known` | `false` | Also list hits that are pages the site already publishes (sitemap, crawled links, homepage assets, `robots.txt`); by default only discoveries are listed |
 | `-no-auto-throttle` | `false` | Do not slow down automatically when the target starts timing out |
+| `-explain-cal` | `false` | Explain calibration: why each finding was reported (deciding stage, the not-found baseline it was compared with, page-shape distance against the limit, new-word ratio, or JSON keys added/missing against the not-found answer), plus every group of responses that was filtered out, with a sample URL. Adds a `calibration` object to JSON findings and a `suppressed` list to the JSON report (see [Checking the filtering](#checking-the-filtering)) |
+| `-no-interactive` | `false` | Turn off the keyboard console (see [Interactive console](#interactive-console)) |
 | `-version` | | Print the version and exit |
 
 ### Reading the output
@@ -400,7 +402,41 @@ Independently of any scope file, hellhound only sends requests to the target's o
 hellhound -u https://target.tld -w big.txt -resume scan.state
 ```
 
-The state file is written (atomically) each time a directory finishes. If the scan is interrupted, run the same command again: completed directories and their findings are loaded, and the scan continues with the queued ones. Only the directory that was in progress is scanned again. The saved scan's wordlist, extensions, depth and calibration size are reused so the continuation tests the same candidates. The file is removed when the scan completes, and a state file from a different target is rejected.
+The state file is written (atomically) each time a directory finishes, every 10 seconds inside a directory, and when the scan is interrupted. If the scan is interrupted, run the same command again: completed directories and their findings are loaded, and the scan continues inside the directory that was in progress, without sending again the requests that were already answered (at most the few that were in flight when it stopped are repeated). On a large wordlist against a slow or rate-limited target, that is the difference between losing seconds and losing hours. The saved scan's wordlist, extensions, depth and calibration size are reused so the continuation tests the same candidates. The file is removed when the scan completes, and a state file from a different target is rejected.
+
+## Interactive console
+
+When hellhound runs in a terminal (both the keyboard and the screen; not with `-silent`, piped input, or `-no-interactive`), single keys steer the scan without restarting it:
+
+| Key | Action |
+|---|---|
+| `p` | Pause / resume sending requests (pausing is immediate, including requests waiting for a rate slot) |
+| `+` / `-` | Raise / lower the request rate limit (1 → 2 → 3 → 5 → 10 → … → 1000 → no limit). With no limit set, `-` starts just below the rate being sent |
+| `s` | Status: phase, current directory, requests sent and the rate over the last few seconds, findings, suppressed responses |
+| `c` | Cluster inspector: every group of filtered-out responses with its count and the reason. Type a number and Enter to see that group's sample response, `p<number>` and Enter to promote the group back into the findings (its responses so far, and every later one like them), Enter to close. The scan keeps running; its log is held until you close the inspector |
+| `q` | Stop now and write the partial report (like Ctrl+C; exit code 130) |
+| `h` | Key help |
+
+The terminal is put back exactly as it was when the scan ends, on Ctrl+C, and on `q`.
+
+## Checking the filtering
+
+Calibration throws away most responses, so it should be checkable rather than trusted. With `-explain-cal` every finding says why it was reported, and every group of discarded responses says why it was discarded:
+
+```
+[calibration] why each finding was reported:
+  [200] https://shop.example/admin
+        differs from the closest status-200 not-found page (distance 30, same-page limit 8)
+  [200] https://shop.example/api/user/7
+        differs from the closest status-200 not-found page (distance 19, same-page limit 8); JSON keys against the not-found answer: +id +name -error
+
+[suppressed] 1250 response(s) filtered out, in 6 group(s):
+     210 × [200] in /admin
+         same page shape as the status-200 not-found page (distance 0, same-page limit 8)
+         e.g. https://shop.example/admin/.env
+```
+
+If a group looks wrong, re-run with `-mc` or `-fc`, or promote it from the interactive console's cluster inspector during the scan.
 
 ## Config files and profiles
 

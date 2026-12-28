@@ -125,6 +125,8 @@ type Verdict struct {
 	Threshold      int     `json:"threshold,omitempty"`       // distance at or below which shapes count as the same page
 	NovelRatio     float64 `json:"novel_ratio,omitempty"`     // vocabulary stage: share of words never seen in a not-found page
 	NovelLimit     float64 `json:"novel_limit,omitempty"`     // vocabulary stage: share at or below which it is a not-found page
+	FixedFields    int     `json:"fixed_fields,omitempty"`    // json-structure stage: fixed values that matched
+	JSONDiff       string  `json:"json_diff,omitempty"`       // a JSON finding's keys against the not-found answer: "+id -error"
 	// Override names the operator filter or matcher (-fc, -fs, -fw, -fl,
 	// -fr, -ft, -mc, -mr, -mt) that replaced calibration's decision; the
 	// stage fields still describe what calibration itself concluded.
@@ -302,9 +304,9 @@ func (c *Calibrator) Classify(baseDir, path string, resp engine.Response) Verdic
 	// JSON answers: compared by structure and fixed values first, which is
 	// exact where hashing and word overlap are thrown by request ids and
 	// timestamps.
-	if b.matchesJSONMiss(resp.Status, resp.Body, echoed, lastSegment(echoed)) {
+	if ok, fixed := b.matchesJSONMiss(resp.Status, resp.Body, echoed, lastSegment(echoed)); ok {
 		return Verdict{Interesting: false, Reason: fmt.Sprintf("matches the not-found JSON structure (status %d)", resp.Status), ClusterKey: hash,
-			Stage: StageJSONStructure, BaselineStatus: resp.Status}
+			Stage: StageJSONStructure, BaselineStatus: resp.Status, FixedFields: fixed}
 	}
 
 	// Cheap first pass: candidate hash (its own path redacted) vs the
@@ -391,11 +393,13 @@ func (c *Calibrator) Classify(baseDir, path string, resp engine.Response) Verdic
 		}
 		v := Verdict{Interesting: true, Reason: fmt.Sprintf("redirect (%d) -> %s, not in baseline", resp.Status, resp.RedirectTo), ClusterKey: hash, Stage: StageNewRedirect}
 		b.closest(&v, resp.Status, hash)
+		v.JSONDiff = b.jsonDiff(resp.Status, resp.Body)
 		return v
 	}
 
 	v := Verdict{Interesting: true, Reason: fmt.Sprintf("status %d does not match any calibrated baseline shape", resp.Status), ClusterKey: hash, Stage: StageNoBaselineMatch}
 	b.closest(&v, resp.Status, hash)
+	v.JSONDiff = b.jsonDiff(resp.Status, resp.Body)
 	return v
 }
 

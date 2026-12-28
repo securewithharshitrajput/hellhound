@@ -36,6 +36,7 @@ type options struct {
 	session, subdomains                       bool
 	targetList                                string
 	jsonl, silent, showKnown                  bool
+	explainCal, noInteractive                 bool
 	wordlistMode                              string
 	headers                                   headerFlag
 	matchCodes, filterCodes, filterSizes      string
@@ -126,6 +127,8 @@ func parseCLI(argv []string) (o *options, code int, exit bool) {
 		jsonlOut       = flag.Bool("jsonl", false, "print results to stdout as JSON lines — one object per finding, crawled URL, form, security finding and API route — for piping into other tools")
 		silent         = flag.Bool("silent", false, "print only result URLs to stdout, one per line (with -jsonl: only JSON lines); no banner, log or summary — for pipelines")
 		showKnown      = flag.Bool("show-known", false, "also list pages the site already publishes (sitemap, crawled links, homepage assets); by default only discoveries are listed")
+		explainCal     = flag.Bool("explain-cal", false, "explain calibration: why each finding was reported (stage, not-found baseline, page-shape distance vs the limit, word ratio or JSON key diff) and a summary of every group of responses filtered out; adds a \"calibration\" object to JSON findings")
+		noInteractive  = flag.Bool("no-interactive", false, "turn off the keyboard console (p pause, +/- rate, s status, c clusters, q stop) that runs when hellhound is in a terminal")
 	)
 	flag.String("config", "", "config file with one \"name = value\" per line (any flag); the command line overrides it")
 	flag.String("profile", "", "preset of defaults: quick, deep or gentle; a config file and the command line override it")
@@ -157,6 +160,7 @@ func parseCLI(argv []string) (o *options, code int, exit bool) {
 		passive: *passive, passiveSources: *passiveSources, passiveMax: *passiveMax,
 		replayProxy: *replayProxy, session: *session, subdomains: *subdomains,
 		targetList: *targetList, jsonl: *jsonlOut, silent: *silent, showKnown: *showKnown,
+		explainCal: *explainCal, noInteractive: *noInteractive,
 		wordlistMode: *wordlistMode, headers: headers, args: args,
 		matchCodes: *matchCodes, filterCodes: *filterCodes, filterSizes: *filterSizes,
 		filterWords: *filterWords, filterLines: *filterLines,

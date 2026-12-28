@@ -18,6 +18,8 @@ type Console interface {
 	DirDone(hits int)                         // a directory finished
 	Clear()                                   // remove the progress line
 	StartProgress(on bool, sent func() int64) // begin drawing the progress line
+	Hold(on bool)                             // keep the log back (interactive inspector) / write it
+	Direct(s string)                          // the interactive console's own output, even while held
 }
 
 // termConsole writes the log to w (coloured, filtered for -silent, or plain)
@@ -36,6 +38,8 @@ func (c *termConsole) Update(dir string, done, total, hits int) {
 }
 func (c *termConsole) DirDone(hits int) { c.prog.DirDone(hits) }
 func (c *termConsole) Clear()           { c.prog.Clear() }
+func (c *termConsole) Hold(on bool)     { c.prog.hold(on) }
+func (c *termConsole) Direct(s string)  { c.prog.direct(s) }
 
 // StartProgress turns the live line on (only meaningful on a terminal) and
 // gives it the request counter it reports.

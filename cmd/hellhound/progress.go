@@ -30,6 +30,10 @@ type progress struct {
 	hitsPrev int // hits in completed directories
 	drawn    bool
 	width    int
+	// held: the interactive inspector has the screen. Log output is kept
+	// in pending and written on release; the status line is not drawn.
+	held    bool
+	pending []string
 }
 
 func newProgress(w *os.File, enabled bool, sent func() int64) *progress {
@@ -49,6 +53,9 @@ func (p *progress) Update(dir string, done, total, hits int) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.held {
+		return
+	}
 	now := time.Now()
 	if dir != p.dir {
 		p.dir, p.dirStart = dir, now
@@ -83,6 +90,10 @@ func (p *progress) DirDone(hits int) {
 func (p *progress) Println(format string, a ...any) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.held {
+		p.pending = append(p.pending, fmt.Sprintf(format+"\n", a...))
+		return
+	}
 	if p.drawn {
 		fmt.Fprint(p.w, "\r\x1b[K")
 		p.drawn = false
@@ -94,11 +105,49 @@ func (p *progress) Println(format string, a ...any) {
 func (p *progress) raw(s string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.held {
+		p.pending = append(p.pending, s)
+		return
+	}
 	if p.drawn {
 		fmt.Fprint(p.w, "\r\x1b[K")
 		p.drawn = false
 	}
 	io.WriteString(p.w, s)
+}
+
+// maxHeld bounds the log lines kept while held; beyond it the oldest go.
+const maxHeld = 2000
+
+// hold starts or ends holding log output; ending it writes what was held.
+func (p *progress) hold(on bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.drawn {
+		fmt.Fprint(p.w, "\r\x1b[K")
+		p.drawn = false
+	}
+	p.held = on
+	if !on {
+		for _, s := range p.pending {
+			io.WriteString(p.w, s)
+		}
+		p.pending = nil
+	}
+}
+
+// direct writes s even while held (the interactive console's own output).
+func (p *progress) direct(s string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.drawn {
+		fmt.Fprint(p.w, "\r\x1b[K")
+		p.drawn = false
+	}
+	io.WriteString(p.w, s)
+	if p.held && len(p.pending) > maxHeld {
+		p.pending = p.pending[len(p.pending)-maxHeld:]
+	}
 }
 
 // Clear removes the status line.

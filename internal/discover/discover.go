@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/securewithharshitrajput/hellhound/internal/analyze"
 	"github.com/securewithharshitrajput/hellhound/internal/engine"
@@ -65,6 +66,11 @@ type Options struct {
 	// without it that detection is off.
 	Home *HomeSnapshot
 
+	// TrackSuppressed keeps a cluster summary of every response judged
+	// uninteresting (Clusters, Promote): for -explain-cal and the
+	// interactive cluster inspector.
+	TrackSuppressed bool
+
 	// OnProgress, if set, is called after every classified response with
 	// the directory being scanned, how many of its candidates are done, how
 	// many it has in total, and the hits so far in that directory. It is
@@ -73,8 +79,13 @@ type Options struct {
 
 	// OnCheckpoint, if set, is called each time a directory has been
 	// scanned completely, with everything needed to continue the scan
-	// later (see Resume).
+	// later (see Resume) — and, with CheckpointEvery, also part-way through
+	// a directory (Checkpoint.Partial set).
 	OnCheckpoint func(Checkpoint)
+	// CheckpointEvery, if positive, also saves progress inside a directory
+	// this often, and when the scan is interrupted, so a long directory on
+	// a slow or rate-limited target is not started over on resume.
+	CheckpointEvery time.Duration
 	// Resume, if set, continues a previous scan from its checkpoint instead
 	// of starting at the base directory.
 	Resume *Checkpoint
@@ -91,6 +102,24 @@ type Checkpoint struct {
 	DirsDone        int            `json:"dirs_done"`        // completed directory count
 	CaseTested      bool           `json:"case_tested"`      // case-sensitivity already probed
 	CaseInsensitive bool           `json:"case_insensitive"` // and its outcome
+	// SampleFirst are queued directories that are really pages, to be given
+	// the short sample pass first (see confirmDirectories).
+	SampleFirst []string `json:"sample_first,omitempty"`
+	// Partial is the directory at the head of Pending when it was saved
+	// part-way through (periodically, or on interrupt), so a resumed scan
+	// continues inside it instead of starting it again.
+	Partial *PartialDir `json:"partial,omitempty"`
+}
+
+// PartialDir is the progress made inside one directory.
+type PartialDir struct {
+	Dir         string   `json:"dir"`
+	Pass        int      `json:"pass"`    // 0: the sample pass, 1: the full wordlist pass
+	Done        int      `json:"done"`    // every candidate of that pass before this index was answered
+	Results     []Result `json:"results"` // findings so far in this directory
+	Total       int      `json:"total"`   // responses so far (for the hit-rate checks)
+	RateLimited int      `json:"rate_limited"`
+	ExpectedN   int      `json:"expected"`
 }
 
 // Result is one classified discovery result, ready for reporting.
@@ -158,6 +187,15 @@ type Discoverer struct {
 	blocked bool
 	// catchAll records directories whose not-found answer is a 2xx.
 	catchAll map[string]bool
+
+	suppressed suppressedRegistry
+	count      counters
+
+	// partialFn saves a checkpoint with the given in-directory progress;
+	// set by Run for the directory being scanned.
+	partialFn func(PartialDir)
+	// resume is the saved in-directory progress to continue from.
+	resume *PartialDir
 }
 
 func New(eng *engine.Engine, opts Options) *Discoverer {
@@ -204,17 +242,29 @@ func (d *Discoverer) Run(ctx context.Context, baseDir string) ([]Result, error) 
 		all = append(all, cp.Results...)
 		dirsDone = cp.DirsDone
 		d.caseTested, d.caseInsensitive = cp.CaseTested, cp.CaseInsensitive
+		for _, sf := range cp.SampleFirst {
+			if d.sampleFirst == nil {
+				d.sampleFirst = map[string]bool{}
+			}
+			d.sampleFirst[sf] = true
+		}
+		if cp.Partial != nil && len(queue) > 0 && queue[0] == cp.Partial.Dir {
+			p := *cp.Partial
+			d.resume = &p
+		}
 	}
 
 	for len(queue) > 0 {
 		dir := queue[0]
 		depth := depthOf[dir]
 
+		d.partialFn = func(p PartialDir) { d.checkpoint(queue, depthOf, all, dirsDone, &p) }
 		results, err := d.scanDir(ctx, dir, depth)
+		d.partialFn = nil
 		if ctx.Err() != nil {
 			// Interrupted part-way through this directory: show what it
-			// found, but leave it queued (no checkpoint) so a resumed scan
-			// covers it completely.
+			// found, but leave it queued; with CheckpointEvery its progress
+			// was saved, so a resumed scan continues inside it.
 			all = append(all, results...)
 			break
 		}
@@ -252,11 +302,24 @@ func (d *Discoverer) Run(ctx context.Context, baseDir string) ([]Result, error) 
 		dirsDone++
 		d.checkpoint(queue, depthOf, all, dirsDone)
 	}
+	// Members of clusters the operator promoted while the scan ran.
+	if promoted := d.suppressed.takePromoted(); len(promoted) > 0 {
+		have := make(map[string]bool, len(all))
+		for _, r := range all {
+			have[r.URL] = true
+		}
+		for _, r := range promoted {
+			if !have[r.URL] {
+				have[r.URL] = true
+				all = append(all, r)
+			}
+		}
+	}
 	return all, nil
 }
 
 // checkpoint hands the current resumable state to OnCheckpoint.
-func (d *Discoverer) checkpoint(queue []string, depthOf map[string]int, all []Result, dirsDone int) {
+func (d *Discoverer) checkpoint(queue []string, depthOf map[string]int, all []Result, dirsDone int, partial ...*PartialDir) {
 	if d.opts.OnCheckpoint == nil {
 		return
 	}
@@ -264,19 +327,31 @@ func (d *Discoverer) checkpoint(queue []string, depthOf map[string]int, all []Re
 	for k, v := range depthOf {
 		depths[k] = v
 	}
-	d.opts.OnCheckpoint(Checkpoint{
+	var sampleFirst []string
+	for _, dir := range queue {
+		if d.sampleFirst[dir] {
+			sampleFirst = append(sampleFirst, dir)
+		}
+	}
+	cp := Checkpoint{
 		Pending:         append([]string(nil), queue...),
 		Depths:          depths,
 		Results:         append([]Result(nil), all...),
 		DirsDone:        dirsDone,
 		CaseTested:      d.caseTested,
 		CaseInsensitive: d.caseInsensitive,
-	})
+		SampleFirst:     sampleFirst,
+	}
+	if len(partial) > 0 {
+		cp.Partial = partial[0]
+	}
+	d.opts.OnCheckpoint(cp)
 }
 
 // scanDir calibrates one directory, fuzzes it with the wordlist (x
 // extensions), and classifies every response.
 func (d *Discoverer) scanDir(ctx context.Context, dir string, depth int) ([]Result, error) {
+	d.count.dir.Store(dir)
 	// A directory that lists its own files needs no guessing: its index
 	// names everything in it. Reading it costs one request; a wordlist pass
 	// costs thousands (on a rate-limited target, minutes).
@@ -392,21 +467,32 @@ func (d *Discoverer) scanDir(ctx context.Context, dir string, depth int) ([]Resu
 	// A page with no evidence of being a directory gets a short sample pass
 	// first, and the full wordlist only if the sample finds something.
 	words := d.opts.Wordlist
-	var results []Result
-	total, rateLimited, expectedN := 0, 0, 0
+	prog := dirProgress{dir: dir, depth: depth, pass: 1}
+	startPass, skip := 0, 0
+	if r := d.resume; r != nil && r.Dir == dir {
+		// Continuing a directory saved part-way through.
+		d.resume = nil
+		prog.results = append(prog.results, r.Results...)
+		prog.total, prog.rateLimited, prog.expectedN = r.Total, r.RateLimited, r.ExpectedN
+		startPass, skip = r.Pass, r.Done
+	}
 	if sample := sampleWords(d.opts.Expected); d.sampleFirst[dir] && len(words) > 4*len(sample) {
 		// Only worth it when the full list is much longer than the sample;
 		// with a short list the full pass costs about the same.
-		results, total, rateLimited, expectedN = d.fuzz(ctx, dir, depth, sample)
-		if len(results) == 0 {
-			d.pagesSampled++
-			return nil, nil
+		if startPass == 0 {
+			prog.pass = 0
+			d.fuzz(ctx, sample, &prog, skip)
+			skip = 0
+			if len(prog.results) == 0 {
+				d.pagesSampled++
+				return nil, nil
+			}
 		}
 		words = without(words, sample)
 	}
-	more, t, rl, en := d.fuzz(ctx, dir, depth, words)
-	results = append(results, more...)
-	total, rateLimited, expectedN = total+t, rateLimited+rl, expectedN+en
+	prog.pass = 1
+	d.fuzz(ctx, words, &prog, skip)
+	results, total, rateLimited, expectedN := prog.results, prog.total, prog.rateLimited, prog.expectedN
 
 	if rateLimited > 0 {
 		d.opts.OnWarning(dir, fmt.Errorf("%d of %d requests were still rate-limited (429) after backing off, so those paths were not checked — re-run with a lower -rate or -c", rateLimited, total))
@@ -417,11 +503,28 @@ func (d *Discoverer) scanDir(ctx context.Context, dir string, depth int) ([]Resu
 	return results, nil
 }
 
-// fuzz requests every word (x extensions) in dir and returns the
-// interesting results, how many responses came back, how many of them
-// were still rate-limited, and how many candidates came from the target's
-// own words (kept out of the hit-rate alarm).
-func (d *Discoverer) fuzz(ctx context.Context, dir string, depth int, words []string) (results []Result, total, rateLimited, expectedN int) {
+// dirProgress is one directory's running totals across its passes (and
+// from a saved checkpoint), which in-directory checkpoints record.
+type dirProgress struct {
+	dir                           string
+	depth, pass                   int
+	results                       []Result
+	total, rateLimited, expectedN int
+}
+
+// candMeta rides on each fuzz request: the candidate path and its index.
+type candMeta struct {
+	path string
+	idx  int
+}
+
+// fuzz requests every word (x extensions) in prog.dir, starting at
+// candidate skip (the ones before were answered in an earlier run), and
+// adds to prog the interesting results, how many responses came back, how
+// many were still rate-limited, and how many candidates came from the
+// target's own words (kept out of the hit-rate alarm).
+func (d *Discoverer) fuzz(ctx context.Context, words []string, prog *dirProgress, skip int) {
+	dir, depth := prog.dir, prog.depth
 	candidates := make([]string, 0, len(words)*len(d.opts.Extensions))
 	expectedCand := map[string]bool{}
 	for _, w := range words {
@@ -431,38 +534,94 @@ func (d *Discoverer) fuzz(ctx context.Context, dir string, depth int, words []st
 				continue
 			}
 			c := joinDir(dir, w+ext)
-			candidates = append(candidates, c)
-			if isExpected {
+			if isExpected && len(candidates) >= skip {
 				expectedCand[c] = true
 			}
+			candidates = append(candidates, c)
 		}
 	}
+	if skip > len(candidates) {
+		skip = len(candidates)
+	}
 
-	reqs := make(chan engine.Request, len(candidates))
+	reqs := make(chan engine.Request, len(candidates)-skip)
 	go func() {
 		defer close(reqs)
-		for _, c := range candidates {
+		for i := skip; i < len(candidates); i++ {
+			c := candidates[i]
 			select {
 			case <-ctx.Done():
 				return
-			case reqs <- engine.Request{Method: "GET", URL: d.opts.BaseURL + encodePath(c), Meta: c}:
+			case reqs <- engine.Request{Method: "GET", URL: d.opts.BaseURL + encodePath(c), Meta: candMeta{c, i}}:
 			}
 		}
 	}()
 
+	// The done mark: every candidate before it has been answered. Requests
+	// finish out of order, so it trails the newest answers by at most the
+	// number in flight — the only requests a resumed scan sends again.
+	done := make([]bool, len(candidates))
+	mark := skip
+	lastSave := time.Now()
+	var results []Result
+	total, rateLimited := 0, 0
+	save := func() {
+		if d.partialFn == nil || d.opts.OnCheckpoint == nil {
+			return
+		}
+		d.partialFn(PartialDir{
+			Dir: dir, Pass: prog.pass, Done: mark,
+			Results: append(append([]Result(nil), prog.results...), results...),
+			Total:   prog.total + total, RateLimited: prog.rateLimited + rateLimited,
+			ExpectedN: prog.expectedN + countExpected(expectedCand, total),
+		})
+	}
+	defer func() {
+		prog.results = append(prog.results, results...)
+		prog.total += total
+		prog.rateLimited += rateLimited
+		prog.expectedN += countExpected(expectedCand, total)
+	}()
+
 	for resp := range d.eng.Run(ctx, reqs) {
+		meta, _ := resp.Req.Meta.(candMeta)
+		if resp.Err == nil || ctx.Err() == nil {
+			// A request cancelled by an interrupt was not answered: it does
+			// not move the done mark.
+			done[meta.idx] = true
+			for mark < len(done) && done[mark] {
+				mark++
+			}
+		}
+		if d.opts.CheckpointEvery > 0 && time.Since(lastSave) >= d.opts.CheckpointEvery {
+			lastSave = time.Now()
+			save()
+		}
 		total++
 		if resp.Err == nil && resp.Status == 429 {
 			rateLimited++
 		}
-		path, _ := resp.Req.Meta.(string)
+		path := meta.path
 		v, forced := d.judge(dir, path, resp)
+		d.count.responses.Add(1)
+		if !v.Interesting && resp.Err == nil && d.opts.TrackSuppressed {
+			if d.suppressed.record(dir, path, depth, resp, v) {
+				// The operator promoted this cluster: report it after all.
+				v.Interesting, forced = true, true
+				v.Override, v.Reason = "promoted", "promoted from a suppressed cluster — "+v.Reason
+			}
+		}
+		if v.Interesting {
+			d.count.hits.Add(1)
+		} else {
+			d.count.suppressed.Add(1)
+		}
 		if d.opts.OnProgress != nil {
 			hits := len(results)
 			if v.Interesting {
 				hits++
 			}
-			d.opts.OnProgress(dir, total, len(candidates), hits)
+			d.opts.OnProgress(dir, skip+total, len(candidates), hits)
 		}
 		if !v.Interesting {
 			continue
@@ -488,7 +647,9 @@ func (d *Discoverer) fuzz(ctx context.Context, dir string, depth int, words []st
 			expected:    expectedCand[path],
 		})
 	}
-	return results, total, rateLimited, countExpected(expectedCand, total)
+	if ctx.Err() != nil && d.opts.CheckpointEvery > 0 {
+		save() // interrupted: keep exactly how far this directory got
+	}
 }
 
 // minAnswered is the fewest calibration probes that must get an answer

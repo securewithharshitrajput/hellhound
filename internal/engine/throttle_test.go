@@ -231,3 +231,74 @@ func TestSetRateAtRuntime(t *testing.T) {
 		t.Errorf("after removing the limit, batch took %s", d)
 	}
 }
+
+// Pause holds new requests until Resume; Ctrl+C (ctx) still ends a paused run.
+func TestPauseAndResume(t *testing.T) {
+	var served atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { served.Add(1) }))
+	defer srv.Close()
+	eng := New(DefaultConfig())
+	eng.Pause()
+	if !eng.Paused() {
+		t.Fatal("Paused() = false after Pause")
+	}
+	done := make(chan struct{})
+	go func() {
+		eng.Do(context.Background(), Request{Method: "GET", URL: srv.URL})
+		close(done)
+	}()
+	time.Sleep(150 * time.Millisecond)
+	if served.Load() != 0 {
+		t.Fatal("a request went out while paused")
+	}
+	eng.Resume()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("request still held after Resume")
+	}
+	eng.Pause()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if r := eng.Do(ctx, Request{Method: "GET", URL: srv.URL}); r.Err == nil {
+		t.Error("a cancelled context should end a paused request")
+	}
+	eng.Resume()
+	eng.Resume() // twice is harmless
+}
+
+// A pause also holds requests that were already waiting for a rate slot:
+// with 8 workers queued behind a 5/s limit, pausing stops sending at once.
+func TestPauseHoldsRateQueuedRequests(t *testing.T) {
+	var served atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { served.Add(1) }))
+	defer srv.Close()
+	cfg := DefaultConfig()
+	cfg.Concurrency, cfg.RatePerSec = 8, 5
+	eng := New(cfg)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reqs := make(chan Request, 100)
+	for i := 0; i < 100; i++ {
+		reqs <- Request{Method: "GET", URL: srv.URL}
+	}
+	close(reqs)
+	out := eng.Run(ctx, reqs)
+	go func() {
+		for range out {
+		}
+	}()
+	time.Sleep(500 * time.Millisecond) // every worker is now waiting for a slot
+	eng.Pause()
+	at := served.Load()
+	time.Sleep(2 * time.Second) // unpaused, 10 more would have gone out
+	if extra := served.Load() - at; extra > 1 {
+		t.Errorf("%d request(s) sent after Pause (at most the one already on the wire)", extra)
+	}
+	eng.Resume()
+	time.Sleep(500 * time.Millisecond)
+	if served.Load() <= at {
+		t.Error("nothing sent after Resume")
+	}
+	cancel()
+}

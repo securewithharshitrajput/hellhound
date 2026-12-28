@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/securewithharshitrajput/hellhound/internal/discover"
@@ -19,10 +20,15 @@ import (
 // lives on the Runner — so a caller (the interactive console, a test) can
 // run, inspect or skip phases instead of having them fixed in one function.
 type Runner struct {
-	o   *options
-	cfg engine.Config
-	eng *engine.Engine
-	em  *emitter
+	o *options
+	// interactive: the keyboard console runs (a terminal, not -silent).
+	interactive bool
+	stop        context.CancelFunc // ends the run like Ctrl+C (console q)
+	phase       phaseName
+	discMu      sync.Mutex // guards disc for the console goroutine
+	cfg         engine.Config
+	eng         *engine.Engine
+	em          *emitter
 
 	ctx     context.Context // cancelled on Ctrl+C
 	scanCtx context.Context // also bounded by -max-time (discovery phases only)
@@ -103,6 +109,7 @@ func NewRunner(o *options) (*Runner, error) {
 		return nil, err
 	}
 	r.cfg, r.eng = cfg, eng
+	r.interactive = interactiveAllowed(o)
 	ui.StartProgress(!o.noProgress, eng.Sent.Load)
 
 	if o.proxyURL != "" {
@@ -112,6 +119,16 @@ func NewRunner(o *options) (*Runner, error) {
 		ui.Printf("hellhound: rate limited to %d request(s)/sec\n", o.rate)
 	}
 	return r, nil
+}
+
+// Phase is the phase running now (for the console's status key).
+func (r *Runner) Phase() string { return r.phase.get() }
+
+// discoverer is the directory scan, once it has started (nil before).
+func (r *Runner) discoverer() *discover.Discoverer {
+	r.discMu.Lock()
+	defer r.discMu.Unlock()
+	return r.disc
 }
 
 // Engine is the runner's HTTP engine (for live controls such as SetRate).
@@ -126,7 +143,14 @@ func (r *Runner) Close() {
 // Run executes every phase in order and returns the process exit code:
 // 0 done, 1 target unreachable or scan error, 130 interrupted.
 func (r *Runner) Run(ctx context.Context) int {
+	ctx, r.stop = context.WithCancel(ctx)
+	defer r.stop()
 	r.ctx = ctx
+	if r.interactive {
+		meter := &rateMeter{}
+		con := startLiveConsole(ctx, &runnerControl{r: r, meter: meter, start: time.Now()}, meter, r.eng.Sent.Load)
+		defer con.stop() // also runs on a panic: the terminal is always restored
+	}
 	// -max-time bounds the discovery phases only. Security checks and
 	// reporting run afterwards on ctx, so a time-limited scan still ends
 	// with a complete report of what it found.
@@ -140,21 +164,29 @@ func (r *Runner) Run(ctx context.Context) int {
 	if r.o.kwMode {
 		return r.RunKeyword()
 	}
+	r.phase.set("preflight")
 	if code, ok := r.Preflight(); !ok {
 		return code
 	}
 	r.PrepareWords()
+	r.phase.set("mining target words")
 	r.Mine()
 	r.DetectTech()
+	r.phase.set("passive archives")
 	r.Passive()
+	r.phase.set("crawling")
 	r.Crawl()
 	r.Extensions()
+	r.phase.set("sensitive-file checks")
 	r.RootSensitive()
+	r.phase.set("directory discovery")
 	if code, ok := r.Discover(); !ok {
 		return code
 	}
 	r.Summarize()
+	r.phase.set("security checks")
 	r.Security()
+	r.phase.set("reporting")
 	r.Report()
 	return r.Finish()
 }
@@ -200,8 +232,14 @@ func (r *Runner) PrepareWords() {
 	if st := o.state; st != nil {
 		r.words, o.depth, o.calibN = st.Words, st.MaxDepth, st.CalibN
 		o.noMine, o.noTechMine, o.crawl = true, true, false
-		ui.Printf("hellhound: resuming from %s — %d director(ies) already done, %d queued, %d finding(s) so far (wordlist, -ext, -depth and -calibrate are taken from the saved scan)\n",
-			o.resumeFile, st.Checkpoint.DirsDone, len(st.Checkpoint.Pending), len(st.Checkpoint.Results))
+		cp := st.Checkpoint
+		found, inside := len(cp.Results), ""
+		if p := cp.Partial; p != nil {
+			found += len(p.Results)
+			inside = fmt.Sprintf(", continuing inside %s after %d answered request(s)", report.Clean(p.Dir), p.Total)
+		}
+		ui.Printf("hellhound: resuming from %s — %d director(ies) already done, %d queued%s, %d finding(s) so far (wordlist, -ext, -depth and -calibrate are taken from the saved scan)\n",
+			o.resumeFile, cp.DirsDone, len(cp.Pending), inside, found)
 	}
 }
 
@@ -327,6 +365,9 @@ func (r *Runner) Crawl() {
 	}
 }
 
+// checkpointEvery is how often -resume saves progress inside a directory.
+var checkpointEvery = 10 * time.Second
+
 // Extensions sets the extensions to try: -ext as checked by parseCLI, or
 // the saved scan's when resuming.
 func (r *Runner) Extensions() {
@@ -366,12 +407,22 @@ func (r *Runner) Discover() (int, bool) {
 		Expected:     r.expected,
 		Home:         discover.SnapshotHome(r.pre),
 		OnProgress:   ui.Update,
+		// The cluster summary feeds -explain-cal and the console's
+		// cluster inspector.
+		TrackSuppressed: o.explainCal || r.interactive,
 		OnWarning: func(dir string, err error) {
 			ui.Line("hellhound: warning: scanning %s: %s (continuing)", report.Clean(dir), report.Clean(err.Error()))
 		},
 	}
+	if o.resumeFile != "" {
+		// Save progress inside long directories too, so a resumed scan
+		// does not send a directory's answered requests again.
+		opts.CheckpointEvery = checkpointEvery
+	}
 	opts.OnCheckpoint = func(cp discover.Checkpoint) {
-		ui.DirDone(len(cp.Results))
+		if cp.Partial == nil {
+			ui.DirDone(len(cp.Results))
+		}
 		if o.resumeFile == "" || r.stateFailed {
 			return
 		}
@@ -384,7 +435,10 @@ func (r *Runner) Discover() (int, bool) {
 	if o.state != nil {
 		opts.Resume = &o.state.Checkpoint
 	}
-	r.disc = discover.New(r.eng, opts)
+	d := discover.New(r.eng, opts)
+	r.discMu.Lock()
+	r.disc = d
+	r.discMu.Unlock()
 
 	ui.Printf("hellhound: calibrating + scanning %s with %d words x %d extensions (depth=%d, concurrency=%d)\n",
 		o.target, len(r.words), len(r.exts), o.depth, o.concurrency)
@@ -407,7 +461,7 @@ func (r *Runner) Discover() (int, bool) {
 		ui.Printf("hellhound: %s after %s, sent %d requests — showing partial results below\n",
 			why, time.Since(start).Round(time.Millisecond), r.eng.Sent.Load())
 		if o.resumeFile != "" && !r.stateFailed {
-			ui.Printf("hellhound: progress is saved in %s — run the same command again to continue from the last completed directory\n", o.resumeFile)
+			ui.Printf("hellhound: progress is saved in %s — run the same command again to continue where it stopped\n", o.resumeFile)
 		} else if o.resumeFile == "" {
 			ui.Println("hellhound: tip: add -resume <file> to be able to continue an interrupted scan")
 		}
@@ -454,6 +508,9 @@ func (r *Runner) Summarize() {
 	r.rep.AddCrawl(r.crawlResults, r.crawlForms)
 	r.rep.Passive = r.passiveLive
 	r.rep.Routes = r.crawlRoutes
+	if o.explainCal {
+		r.rep.AddCalibration(r.listed, r.disc.Clusters())
+	}
 }
 
 // Security runs the Tier-A security phases. Each one is independent and
@@ -481,6 +538,9 @@ func (r *Runner) Report() {
 	o, ctx := r.o, r.ctx
 	if r.em.text() {
 		report.WriteSummary(os.Stdout, r.rep)
+		if o.explainCal {
+			report.WriteExplain(os.Stdout, r.rep)
+		}
 	} else {
 		r.em.findings(r.rep, r.listed, r.hiddenKnown)
 	}

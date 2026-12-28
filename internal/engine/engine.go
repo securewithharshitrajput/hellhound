@@ -209,6 +209,9 @@ type Engine struct {
 	// pause gates all workers during backoff. When closed, work proceeds.
 	pauseMu sync.RWMutex
 	paused  chan struct{}
+	// manual is the operator's pause (Pause/Resume), separate from the
+	// automatic backoff pauses above: closed while running.
+	manual chan struct{}
 	// rate gates request STARTS across all workers; nil when unlimited.
 	// Swapped atomically because auto-throttling can install one mid-scan.
 	rate atomic.Pointer[limiter]
@@ -316,6 +319,7 @@ func NewErr(cfg Config) (*Engine, error) {
 	ready := make(chan struct{})
 	close(ready)
 	e.paused = ready
+	e.manual = ready
 	return e, proxyErr
 }
 
@@ -400,12 +404,70 @@ func (e *Engine) DoAll(ctx context.Context, reqs []Request) []Response {
 }
 
 func (e *Engine) waitIfPaused(ctx context.Context) {
+	for {
+		e.pauseMu.RLock()
+		ch, man := e.paused, e.manual
+		e.pauseMu.RUnlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return
+		}
+		select {
+		case <-man:
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// waitManual blocks while the operator has paused the engine; false if ctx
+// ended first.
+func (e *Engine) waitManual(ctx context.Context) bool {
 	e.pauseMu.RLock()
-	ch := e.paused
+	man := e.manual
 	e.pauseMu.RUnlock()
 	select {
-	case <-ch:
+	case <-man:
+		return true
 	case <-ctx.Done():
+		return false
+	}
+}
+
+// Pause holds every new request until Resume (the interactive console's
+// pause). Requests already sent finish normally. Pausing twice is harmless.
+func (e *Engine) Pause() {
+	e.pauseMu.Lock()
+	defer e.pauseMu.Unlock()
+	select {
+	case <-e.manual:
+		e.manual = make(chan struct{})
+	default: // already paused
+	}
+}
+
+// Resume lets held requests go.
+func (e *Engine) Resume() {
+	e.pauseMu.Lock()
+	defer e.pauseMu.Unlock()
+	select {
+	case <-e.manual:
+	default:
+		close(e.manual)
+	}
+}
+
+// Paused reports whether the operator paused the engine.
+func (e *Engine) Paused() bool {
+	e.pauseMu.RLock()
+	defer e.pauseMu.RUnlock()
+	select {
+	case <-e.manual:
+		return false
+	default:
+		return true
 	}
 }
 
@@ -740,6 +802,12 @@ func (e *Engine) once(ctx context.Context, r Request) Response {
 		if ctx.Err() != nil {
 			return Response{Req: r, Err: ctx.Err()}
 		}
+	}
+	// The operator may have paused while this request waited for its rate
+	// slot: hold it here too, so a pause stops requests at once rather than
+	// after every worker's queued one has gone out.
+	if !e.waitManual(ctx) {
+		return Response{Req: r, Err: ctx.Err()}
 	}
 	start := time.Now()
 	hr, err := e.client.Do(httpReq)
