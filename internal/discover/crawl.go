@@ -364,7 +364,7 @@ func CrawlOpts(ctx context.Context, eng *engine.Engine, target string, cfg Crawl
 						if apiTypes[br.Type] || br.GraphQL != "" || br.Blocked {
 							// A GraphQL query and a blocked mutation to the same URL
 							// are different calls.
-							if k := fmt.Sprint(br.Method, " ", br.URL, " ", br.GraphQL, " ", br.Blocked); !seenAPI[k] {
+							if k := fmt.Sprint(br.Method, " ", withoutCacheBusters(br.URL), " ", br.GraphQL, " ", br.Blocked); !seenAPI[k] {
 								seenAPI[k] = true
 								stats.APICalls = append(stats.APICalls, br)
 							}
@@ -605,7 +605,43 @@ func resolveIn(page *url.URL, raw string, hostOK func(string) bool) *url.URL {
 	if abs.Scheme != "http" && abs.Scheme != "https" {
 		return nil
 	}
+	dropCacheBusters(abs)
 	return abs
+}
+
+// cacheBusterParams are query parameters a framework adds with a fresh
+// random value to every request for the same page. Next.js puts
+// "?_rsc=<random>" on each client-side navigation; left in, every page is
+// crawled, listed and reported again once per navigation that reached it.
+var cacheBusterParams = map[string]bool{"_rsc": true}
+
+// dropCacheBusters removes cacheBusterParams from u's query in place.
+func dropCacheBusters(u *url.URL) {
+	if u.RawQuery == "" {
+		return
+	}
+	q := u.Query()
+	changed := false
+	for k := range q {
+		if cacheBusterParams[k] {
+			q.Del(k)
+			changed = true
+		}
+	}
+	if changed {
+		u.RawQuery = q.Encode()
+	}
+}
+
+// withoutCacheBusters is dropCacheBusters for a URL string; a string that
+// does not parse is returned unchanged.
+func withoutCacheBusters(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.RawQuery == "" {
+		return raw
+	}
+	dropCacheBusters(u)
+	return u.String()
 }
 
 // maxLinkLen bounds the path+query of a link worth following; longer ones
@@ -641,7 +677,9 @@ func canonicalURL(u *url.URL) string {
 	q := u.Query()
 	names := make([]string, 0, len(q))
 	for k := range q {
-		names = append(names, k)
+		if !cacheBusterParams[k] {
+			names = append(names, k)
+		}
 	}
 	sort.Strings(names)
 	return u.Scheme + "://" + u.Host + path + "?" + strings.Join(names, "&")

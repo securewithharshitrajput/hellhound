@@ -290,3 +290,74 @@ func TestCrawlSubdomainScope(t *testing.T) {
 		}
 	}
 }
+
+// TestCrawlIgnoresNextRSCCacheBuster: Next.js adds "?_rsc=<random>" to every
+// client-side navigation. Each value is the same page, so the crawl must
+// request and list it once, without the parameter, while a real parameter
+// next to it is kept.
+func TestCrawlIgnoresNextRSCCacheBuster(t *testing.T) {
+	var aHits, bHits atomic.Int32
+	var badQuery atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("_rsc") {
+			badQuery.Store(r.URL.String())
+		}
+		switch r.URL.Path {
+		case "/":
+			page(w, 200, `<a href="/a?_rsc=one">1</a><a href="/a?_rsc=two">2</a><a href="/a">3</a>`+
+				`<a href="/b?_rsc=x&id=3">4</a><a href="/b?id=3&_rsc=y">5</a>`)
+		case "/a":
+			aHits.Add(1)
+			page(w, 200, `<a href="/a?_rsc=three">self</a>`)
+		case "/b":
+			bHits.Add(1)
+			if r.URL.Query().Get("id") != "3" {
+				t.Errorf("/b lost its real parameter: %s", r.URL)
+			}
+			page(w, 200, "b")
+		default:
+			page(w, 404, "nf")
+		}
+	}))
+	defer srv.Close()
+	res := Crawl(context.Background(), testEngine(), srv.URL, 3, 50)
+	if q, _ := badQuery.Load().(string); q != "" {
+		t.Errorf("crawl sent the cache-buster: %s", q)
+	}
+	if aHits.Load() != 1 || bHits.Load() != 1 {
+		t.Errorf("want /a and /b requested once each, got %d and %d", aHits.Load(), bHits.Load())
+	}
+	for _, r := range res {
+		if strings.Contains(r.URL, "_rsc") {
+			t.Errorf("result keeps the cache-buster: %s", r.URL)
+		}
+	}
+	if len(res) != 2 {
+		t.Errorf("want 2 pages, got %d: %+v", len(res), res)
+	}
+}
+
+func TestWithoutCacheBusters(t *testing.T) {
+	cases := map[string]string{
+		"https://h/go/login?_rsc=Sdev7PUlRw12F58X":  "https://h/go/login",
+		"https://h/contact?type=onboard&_rsc=bME4Q": "https://h/contact?type=onboard",
+		"https://h/api?q=":                          "https://h/api?q=",
+		"https://h/plain":                           "https://h/plain",
+		"https://h/x?rsc=1":                         "https://h/x?rsc=1", // only the exact name
+	}
+	for in, want := range cases {
+		if got := withoutCacheBusters(in); got != want {
+			t.Errorf("withoutCacheBusters(%q) = %q, want %q", in, got, want)
+		}
+	}
+	a := Form{Method: "GET", Action: "https://h/go/login", HasPassword: true}
+	b := Form{Method: "GET", Action: "https://h/go/login?_rsc=abc", HasPassword: true}
+	if formKey(a) != formKey(b) {
+		t.Errorf("login form on the _rsc page counted as a second form: %q vs %q", formKey(a), formKey(b))
+	}
+	u1, _ := url.Parse("https://h/a?_rsc=1&id=2")
+	u2, _ := url.Parse("https://h/a?id=9")
+	if canonicalURL(u1) != canonicalURL(u2) {
+		t.Errorf("canonicalURL keeps _rsc: %q vs %q", canonicalURL(u1), canonicalURL(u2))
+	}
+}

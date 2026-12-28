@@ -251,7 +251,7 @@ func (f Form) GetURL() string {
 func formKey(f Form) string {
 	fields := append([]string(nil), f.Fields...)
 	sort.Strings(fields)
-	return f.Method + " " + f.Action + " " + strings.Join(fields, ",")
+	return f.Method + " " + withoutCacheBusters(f.Action) + " " + strings.Join(fields, ",")
 }
 
 // ClassifyForms turns forms into security findings. Nothing is submitted:
