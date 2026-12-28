@@ -453,16 +453,33 @@ func (d *Discoverer) scanDir(ctx context.Context, dir string, depth int) ([]Resu
 		if extra < 6 {
 			extra = 6
 		}
-		more := make([]engine.Request, extra)
-		moreTokens := make([]string, len(more))
-		for i := range more {
-			moreTokens[i] = analyze.RandomToken()
-			more[i] = engine.Request{Method: "GET", URL: d.opts.BaseURL + joinDir(dir, moreTokens[i])}
+		sample := func() *analyze.Baseline {
+			more := make([]engine.Request, extra)
+			moreTokens := make([]string, len(more))
+			for i := range more {
+				moreTokens[i] = analyze.RandomToken()
+				more[i] = engine.Request{Method: "GET", URL: d.opts.BaseURL + joinDir(dir, moreTokens[i])}
+			}
+			for i, r := range d.eng.DoAll(ctx, more) {
+				probes = append(probes, analyze.Probe{Token: moreTokens[i], Resp: r})
+			}
+			return d.cal.Learn(dir, probes)
 		}
-		for i, r := range d.eng.DoAll(ctx, more) {
-			probes = append(probes, analyze.Probe{Token: moreTokens[i], Resp: r})
+		b = sample()
+		// The vocabulary knows only the words its probes happened to show
+		// (a page recommending a few random products out of many leaves
+		// some unseen, and a not-found page showing two of them would read
+		// as a page of its own). Keep sampling until two batches in a row
+		// teach no new word — one quiet batch is too often luck while a
+		// few words are still unseen — up to maxVocabBatches more batches.
+		for i, quiet := 0, 0; i < maxVocabBatches && quiet < 2 && ctx.Err() == nil; i++ {
+			before := b.VocabularySize()
+			if b = sample(); b.VocabularySize() <= before {
+				quiet++
+			} else {
+				quiet = 0
+			}
 		}
-		d.cal.Learn(dir, probes)
 		if !d.warnedUnstable {
 			d.warnedUnstable = true
 			d.opts.OnWarning(dir, fmt.Errorf("this target answers unknown paths with content that changes on every request; switched to vocabulary-based filtering — a real page that reuses the same wording may be missed"))
@@ -775,3 +792,8 @@ func (d *Discoverer) fuzz(ctx context.Context, words []string, prog *dirProgress
 // minAnswered is the fewest calibration probes that must get an answer
 // before a directory's results can be trusted.
 const minAnswered = 2
+
+// maxVocabBatches bounds the extra calibration batches sent while a
+// changing not-found page's vocabulary still grows: at most
+// maxVocabBatches*CalibrationN more requests per such directory.
+const maxVocabBatches = 5

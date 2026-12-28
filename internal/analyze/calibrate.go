@@ -40,6 +40,20 @@ func (b *Baseline) Unstable() bool {
 	return b != nil && (b.unstable || len(b.dynamic) > 0)
 }
 
+// VocabularySize is how many distinct words this directory's vocabulary
+// models know (0 when it has none). A caller sampling a changing not-found
+// page can stop once more probes no longer add to it.
+func (b *Baseline) VocabularySize() int {
+	if b == nil {
+		return 0
+	}
+	n := 0
+	for _, m := range b.dynamic {
+		n += len(m.vocab)
+	}
+	return n
+}
+
 // CatchAll reports whether this directory answers paths that cannot exist
 // with a success status (2xx) — typical of single-page apps and catch-all
 // routers. Under such a directory every page looks like a "directory", so
@@ -233,6 +247,7 @@ func (c *Calibrator) Learn(baseDir string, probes []Probe) *Baseline {
 		b.Signatures = append(b.Signatures, sig)
 	}
 	b.dynamic, b.unstable = buildDynamicModels(baseDir, probes)
+	c.inheritVocabulary(b, probes)
 	b.jsonModels = buildJSONModels(baseDir, probes)
 	if len(b.Signatures) == 0 {
 		// Target never responded during calibration (all errors) — treat
@@ -484,6 +499,84 @@ func sizeBucket(n int) int {
 		return (n / 32) * 32
 	default:
 		return (n / 256) * 256
+	}
+}
+
+// inheritVocabulary widens a directory's vocabulary models with its
+// nearest calibrated ancestor's, when the directory's own not-found pages
+// are that ancestor's not-found pages.
+//
+// A vocabulary model only knows the words its probes happened to show. A
+// page that recommends a few random products out of twenty, sampled by a
+// dozen probes, leaves a product or two unseen in each directory, and a
+// not-found page that happens to show two of them then reads as a page of
+// its own: in a recursive scan, every subdirectory re-learned the template
+// from its own small sample and let a few of these through. A site's
+// not-found page is usually site-wide, so the ancestor's (larger, already
+// tested) vocabulary describes it too.
+//
+// The test is strict: every one of this directory's probes with that
+// status must be a not-found page by the ancestor's own model. A directory
+// with a different not-found page (another application mounted there)
+// fails it and keeps only its own words. Only words are added: the
+// directory keeps its own novelty limit, and the ancestor is not changed.
+func (c *Calibrator) inheritVocabulary(b *Baseline, probes []Probe) {
+	if len(b.dynamic) == 0 || b.BaseDir == "/" {
+		return
+	}
+	var anc *Baseline
+	for dir := b.BaseDir; dir != "/"; {
+		if i := strings.LastIndexByte(dir, '/'); i > 0 {
+			dir = dir[:i]
+		} else {
+			dir = "/"
+		}
+		if a := c.baselines[dir]; a != nil && len(a.dynamic) > 0 {
+			anc = a
+			break
+		}
+	}
+	if anc == nil {
+		return
+	}
+	for status, m := range b.dynamic {
+		am := anc.dynamic[status]
+		if am == nil {
+			continue
+		}
+		same, n := true, 0
+		for _, p := range probes {
+			if p.Resp.Err != nil || p.Resp.Status != status {
+				continue
+			}
+			probePath := joinDir(b.BaseDir, p.Token)
+			toks := tokenSet(capBytes(p.Resp.Body, maxTemplateBody), probePath, p.Token)
+			if len(toks) == 0 {
+				continue
+			}
+			n++
+			novel := 0
+			for t := range toks {
+				if _, ok := am.vocab[t]; !ok {
+					novel++
+				}
+			}
+			if float64(novel)/float64(len(toks)) > am.threshold {
+				same = false
+				break
+			}
+		}
+		if !same || n == 0 {
+			continue
+		}
+		merged := &vocabModel{vocab: make(map[string]struct{}, len(m.vocab)+len(am.vocab)), threshold: m.threshold}
+		for t := range m.vocab {
+			merged.vocab[t] = struct{}{}
+		}
+		for t := range am.vocab {
+			merged.vocab[t] = struct{}{}
+		}
+		b.dynamic[status] = merged
 	}
 }
 
