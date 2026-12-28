@@ -24,3 +24,9 @@ func killTree(cmd *exec.Cmd) {
 		cmd.Process.Kill()
 	}
 }
+
+// processGone reports whether no process has this pid (a process we may not
+// signal still exists).
+func processGone(pid int) bool {
+	return pid > 0 && syscall.Kill(pid, 0) == syscall.ESRCH
+}

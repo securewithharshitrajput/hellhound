@@ -63,7 +63,9 @@ type Runner struct {
 	disc        *discover.Discoverer
 	results     []discover.Result
 	interrupted bool
-	stateFailed bool
+	// outputFailed: a -json/-csv/-sarif file could not be written (exit 1).
+	outputFailed bool
+	stateFailed  bool
 
 	rep         report.JSONReport
 	listed      []discover.Result
@@ -640,15 +642,22 @@ func (r *Runner) Report() {
 	replayHits(ctx, r.cfg, o.replayProxy, r.results, r.crawlResults, r.passiveLive)
 
 	report.SARIFVersion = banner.Version
-	writeOutput("JSON", o.jsonOut, r.rep, report.WriteJSON)
-	writeOutput("CSV", o.csvOut, r.rep, report.WriteCSV)
-	writeOutput("SARIF", o.sarifOut, r.rep, report.WriteSARIF)
+	for _, ok := range []bool{
+		writeOutput("JSON", o.jsonOut, r.rep, report.WriteJSON),
+		writeOutput("CSV", o.csvOut, r.rep, report.WriteCSV),
+		writeOutput("SARIF", o.sarifOut, r.rep, report.WriteSARIF),
+	} {
+		r.outputFailed = r.outputFailed || !ok
+	}
 }
 
 // Finish reports out-of-scope requests and returns the exit code.
 func (r *Runner) Finish() int {
 	if n := r.eng.Blocked.Load(); n > 0 {
 		ui.Printf("hellhound: %d request(s) were not sent because they fell outside the allowed scope\n", n)
+	}
+	if r.outputFailed {
+		return 1 // a report file the operator asked for was not written
 	}
 	if r.sessionExpired {
 		return 3 // stopped: the session expired (progress kept with -resume)

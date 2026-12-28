@@ -128,3 +128,24 @@ func TestLoginAndLogoutPatterns(t *testing.T) {
 		}
 	}
 }
+
+// A value no request header can carry is refused when the file is read,
+// with its line, instead of failing every request of the scan.
+func TestParseRejectsUnsendableValues(t *testing.T) {
+	t.Setenv("HH_TOKEN_WITH_NEWLINE", "abc\nX-Injected: 1")
+	for _, tc := range []struct{ in, want string }{
+		{"cookie = sid=a\x00b\n", "line 1: cookie holds a control character"},
+		{"\nbearer = $HH_TOKEN_WITH_NEWLINE\n", "line 2: bearer holds a control character"},
+		{"header = X-A: b\rc\n", "control character"},
+		{"header = X(A): b\n", "not a valid header name"},
+		{"header = Ünicode: b\n", "not a valid header name"},
+	} {
+		_, _, err := Parse(strings.NewReader(tc.in))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%q: err %v, want %q", tc.in, err, tc.want)
+		}
+	}
+	if _, _, err := Parse(strings.NewReader("header = X-Tab: a\tb\ncookie = a=b c\n")); err != nil {
+		t.Errorf("a tab or a space inside a value is fine: %v", err)
+	}
+}

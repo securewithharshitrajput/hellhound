@@ -6,10 +6,15 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -244,5 +249,91 @@ func TestConnCallsEventsErrors(t *testing.T) {
 	defer cancel()
 	if err := c.Call(ctx, "", "Slow.call", nil, nil); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("an unanswered call must end with its context: %v", err)
+	}
+}
+
+// A browser that stops reading must not hang a call, or Close, forever:
+// the write gives up and the connection ends.
+func TestWriteToAPeerThatStopsReading(t *testing.T) {
+	old := writeTimeout
+	writeTimeout = 300 * time.Millisecond
+	defer func() { writeTimeout = old }()
+	release := make(chan struct{})
+	url := wsServer(t, false, func(s *serverConn) { <-release }) // never reads
+	defer close(release)
+	c, err := Dial(context.Background(), url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	big := map[string]string{"x": strings.Repeat("a", 4<<20)}
+	done := make(chan error, 1)
+	go func() {
+		for {
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			err := c.Call(ctx, "", "Runtime.evaluate", big, nil)
+			cancel()
+			if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+				done <- err
+				return
+			}
+		}
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, os.ErrDeadlineExceeded) && !errors.Is(err, ErrClosed) && !errors.Is(err, net.ErrClosed) {
+			t.Logf("write ended with: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a call kept writing to a peer that never reads")
+	}
+	closed := make(chan struct{})
+	go func() { c.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close hung on a peer that never reads")
+	}
+}
+
+// Only a profile whose lock names this host and a dead process is swept.
+func TestSweepStaleProfiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("not swept on Windows")
+	}
+	dir := t.TempDir()
+	host, _ := os.Hostname()
+	dead := exec.Command("true")
+	if err := dead.Run(); err != nil {
+		t.Skip(err)
+	}
+	mk := func(name, lock string, age time.Duration) string {
+		p := filepath.Join(dir, name)
+		os.Mkdir(p, 0o700)
+		os.WriteFile(filepath.Join(p, "Local State"), []byte("{}"), 0o600)
+		if lock != "" {
+			os.Symlink(lock, filepath.Join(p, "SingletonLock"))
+		}
+		ts := time.Now().Add(-age)
+		os.Chtimes(p, ts, ts)
+		return p
+	}
+	stale := mk(profilePrefix+"1", fmt.Sprintf("%s-%d", host, dead.Process.Pid), time.Hour)
+	keep := []string{
+		mk(profilePrefix+"2", fmt.Sprintf("%s-%d", host, os.Getpid()), time.Hour),        // a live browser
+		mk(profilePrefix+"3", fmt.Sprintf("other-host-%d", dead.Process.Pid), time.Hour), // another machine's (shared /tmp)
+		mk(profilePrefix+"4", "", time.Hour),                                             // no lock: cannot judge
+		mk(profilePrefix+"5", fmt.Sprintf("%s-%d", host, dead.Process.Pid), 0),           // just created
+		mk("chrome-other-6", fmt.Sprintf("%s-%d", host, dead.Process.Pid), time.Hour),    // not ours
+	}
+	if n := sweepStaleProfiles(dir); n != 1 {
+		t.Errorf("%d removed, want 1", n)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Error("the stale profile is still there")
+	}
+	for _, p := range keep {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("%s was removed", filepath.Base(p))
+		}
 	}
 }

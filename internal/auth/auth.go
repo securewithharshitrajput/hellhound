@@ -68,6 +68,19 @@ func expand(v string, line int) (string, error) {
 	return out, nil
 }
 
+func isControl(r rune) bool { return r < 0x20 && r != '\t' || r == 0x7f }
+
+// isToken reports whether s is a valid HTTP header name (RFC 9110 token).
+func isToken(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0) {
+			return false
+		}
+	}
+	return s != ""
+}
+
 // Parse reads every profile in r.
 func Parse(r io.Reader) (map[string]*Profile, []string, error) {
 	profiles := map[string]*Profile{}
@@ -120,6 +133,12 @@ func Parse(r io.Reader) (map[string]*Profile, []string, error) {
 		if val == "" {
 			return nil, nil, fmt.Errorf("line %d: %s has no value", n, key)
 		}
+		// A control character (a NUL, or a line break from an environment
+		// variable) cannot go into a request header: the HTTP client would
+		// refuse every request, so the scan would quietly find nothing.
+		if i := strings.IndexFunc(val, isControl); i >= 0 {
+			return nil, nil, fmt.Errorf("line %d: %s holds a control character (byte %#02x)", n, key, val[i])
+		}
 		p := get()
 		switch key {
 		case "cookie", "cookies":
@@ -147,6 +166,9 @@ func Parse(r io.Reader) (map[string]*Profile, []string, error) {
 			name = strings.TrimSpace(name)
 			if !ok || name == "" || strings.ContainsAny(name, " \t") {
 				return nil, nil, fmt.Errorf("line %d: a header is written Name: value", n)
+			}
+			if !isToken(name) {
+				return nil, nil, fmt.Errorf("line %d: %q is not a valid header name", n, name)
 			}
 			p.Headers = append(p.Headers, [2]string{http.CanonicalHeaderKey(name), strings.TrimSpace(v)})
 		case "check":

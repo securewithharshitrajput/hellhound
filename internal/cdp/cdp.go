@@ -177,10 +177,10 @@ func (c *Conn) Call(ctx context.Context, sessionID, method string, params, resul
 	c.mu.Unlock()
 
 	b, err := json.Marshal(message{ID: id, Method: method, Params: raw, SessionID: sessionID})
-	if err != nil {
-		return err
+	if err == nil {
+		err = c.ws.WriteText(b)
 	}
-	if err := c.ws.WriteText(b); err != nil {
+	if err != nil {
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()

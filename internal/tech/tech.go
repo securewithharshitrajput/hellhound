@@ -169,6 +169,9 @@ func readBounded(path string) ([]byte, error) {
 func (r *Rules) Add(doc []byte, source string) error { return r.add(doc, source, nil) }
 
 func (r *Rules) add(doc []byte, source string, cats map[string]string) error {
+	if r.techs == nil {
+		r.techs = map[string]*Tech{} // a zero Rules is an empty, usable set
+	}
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(doc, &top); err != nil {
 		return fmt.Errorf("%s: %w", source, err)

@@ -41,7 +41,8 @@ func Launch(ctx context.Context, o LaunchOptions) (*Browser, error) {
 	if o.Path == "" {
 		return nil, errors.New("cdp: no browser path")
 	}
-	profile, err := os.MkdirTemp("", "hellhound-cdp-")
+	sweepStaleProfiles(os.TempDir())
+	profile, err := os.MkdirTemp("", profilePrefix)
 	if err != nil {
 		return nil, err
 	}

@@ -83,7 +83,7 @@ func Normalize(body []byte, extra ...string) []byte {
 		}
 	}
 	if len(needles) == 0 {
-		return replaceExceptBeforeTagClose(volatileRe, body)
+		return replaceExceptBeforeTagClose(volatileFindAll(body), body)
 	}
 	for _, n := range needles {
 		if !isASCII(n) {
@@ -115,7 +115,7 @@ func normalizeRegex(body []byte, needles []string) []byte {
 	if err != nil {
 		re = volatileRe
 	}
-	return replaceExceptBeforeTagClose(re, body)
+	return replaceExceptBeforeTagClose(re.FindAllIndex(body, -1), body)
 }
 
 // redactionMatches reproduces, without compiling anything per call, what
@@ -145,7 +145,7 @@ func redactionMatches(body []byte, needles []string) [][2]int {
 			from = st + 1
 		}
 	}
-	vol := volatileRe.FindAllIndex(body, -1)
+	vol := volatileFindAll(body)
 	vi := 0
 	// nextVol returns the leftmost volatile match starting at or after
 	// from. When a needle match ended inside a volatile match (they
@@ -156,7 +156,7 @@ func redactionMatches(body []byte, needles []string) [][2]int {
 			vi++
 		}
 		if vi < len(vol) && vol[vi][0] < from {
-			if loc := volatileRe.FindIndex(body[from:vol[vi][1]]); loc != nil {
+			if loc := volatileFind(body[from:vol[vi][1]]); loc != nil {
 				return from + loc[0], from + loc[1], true
 			}
 			vi++
@@ -231,8 +231,7 @@ func asciiLower(b []byte) []byte {
 	return out
 }
 
-func replaceExceptBeforeTagClose(re *regexp.Regexp, body []byte) []byte {
-	matches := re.FindAllIndex(body, -1)
+func replaceExceptBeforeTagClose(matches [][]int, body []byte) []byte {
 	if matches == nil {
 		return body
 	}

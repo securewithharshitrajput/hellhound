@@ -142,9 +142,16 @@ func (w *wsConn) writeFrame(op byte, payload []byte) error {
 	for i, b := range payload {
 		buf[len(hdr)+i] = b ^ mask[i&3]
 	}
+	// A browser that stops reading (hung, or stopped by a debugger) must
+	// not hold a write, and with it the caller and Close, forever.
+	w.c.SetWriteDeadline(time.Now().Add(writeTimeout))
 	_, err := w.c.Write(buf)
 	return err
 }
+
+// writeTimeout bounds one frame write. DevTools reads continuously; a frame
+// it has not taken in this long will never be taken.
+var writeTimeout = 10 * time.Second
 
 // WriteText sends one text message.
 func (w *wsConn) WriteText(p []byte) error { return w.writeFrame(opText, p) }

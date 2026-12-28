@@ -1,3 +1,8 @@
+//go:build !windows
+
+// These tests check process groups and parent-death signals, which are
+// Unix concepts; on Windows the browser is stopped by killing its process.
+
 package cdp
 
 import (
@@ -152,7 +157,8 @@ func TestBrowserDiesWithParent(t *testing.T) {
 	}
 	path := findChrome(t)
 	cmd := exec.Command(os.Args[0], "-test.run=^TestBrowserDiesWithParent$")
-	cmd.Env = append(os.Environ(), "HH_CDP_HELPER=1", "HH_CDP_BROWSER="+path)
+	tmp := t.TempDir() // the killed run's profile stays here, not in the shared temp dir
+	cmd.Env = append(os.Environ(), "HH_CDP_HELPER=1", "HH_CDP_BROWSER="+path, "TMPDIR="+tmp)
 	out, _ := cmd.StdoutPipe()
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -182,6 +188,15 @@ func TestBrowserDiesWithParent(t *testing.T) {
 		syscall.Kill(-pid, syscall.SIGKILL)
 		t.Error("browser survived the death of the process that started it")
 	}
-	matches, _ := filepath.Glob(filepath.Join(os.TempDir(), "hellhound-cdp-*"))
-	_ = matches // the profile of a killed run is left for the OS temp cleaner
+	// Nobody was left to delete the profile; the next launch sweeps it,
+	// because its lock names a browser that no longer exists.
+	left, _ := filepath.Glob(filepath.Join(tmp, profilePrefix+"*"))
+	if len(left) != 1 {
+		t.Fatalf("expected the killed run's profile, found %v", left)
+	}
+	old := time.Now().Add(-2 * time.Minute)
+	os.Chtimes(left[0], old, old)
+	if n := sweepStaleProfiles(tmp); n != 1 {
+		t.Errorf("the stale profile was not swept (%d removed)", n)
+	}
 }

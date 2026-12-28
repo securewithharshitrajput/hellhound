@@ -333,21 +333,29 @@ func checkWritable(paths ...string) error {
 // writeOutput writes rep to path using the given format writer, exiting on
 // any error. A no-op when path is empty, so each -json/-csv/-sarif flag is
 // independent and any combination can be produced in one run.
-func writeOutput(label, path string, rep report.JSONReport, write func(io.Writer, report.JSONReport) error) {
+//
+// It reports a failure instead of exiting: the other formats are still
+// written, and the browser (with -render) is still shut down and its
+// profile removed before the process exits with code 1.
+func writeOutput(label, path string, rep report.JSONReport, write func(io.Writer, report.JSONReport) error) (ok bool) {
 	if path == "" {
-		return
+		return true
 	}
 	f, err := os.Create(path)
 	if err != nil {
 		ui.Printf("hellhound: could not write %s report: %v\n", label, err)
-		os.Exit(1)
+		return false
 	}
-	defer f.Close()
-	if err := write(f, rep); err != nil {
+	err = write(f, rep)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
 		ui.Printf("hellhound: error encoding %s report: %v\n", label, err)
-		os.Exit(1)
+		return false
 	}
 	ui.Printf("hellhound: wrote %s report to %s\n", label, path)
+	return true
 }
 
 // runAPIDiscovery actively probes conventional OpenAPI/Swagger and GraphQL

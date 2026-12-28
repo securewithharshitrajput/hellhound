@@ -82,10 +82,13 @@ func runKeywordMode(ctx context.Context, eng *engine.Engine, t discover.Template
 		em.findings(rep, results, nil)
 	}
 	replay(results)
-	writeOutput("JSON", jsonOut, rep, report.WriteJSON)
-	writeOutput("CSV", csvOut, rep, report.WriteCSV)
 	report.SARIFVersion = banner.Version
-	writeOutput("SARIF", sarifOut, rep, report.WriteSARIF)
+	okJSON := writeOutput("JSON", jsonOut, rep, report.WriteJSON)
+	okCSV := writeOutput("CSV", csvOut, rep, report.WriteCSV)
+	okSARIF := writeOutput("SARIF", sarifOut, rep, report.WriteSARIF)
+	if !okJSON || !okCSV || !okSARIF {
+		return 1
+	}
 	if ctx.Err() != nil {
 		return 130
 	}
