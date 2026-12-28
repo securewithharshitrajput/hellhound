@@ -9,9 +9,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/securewithharshitrajput/hellhound/internal/banner"
 	"github.com/securewithharshitrajput/hellhound/internal/discover"
 	"github.com/securewithharshitrajput/hellhound/internal/engine"
 	"github.com/securewithharshitrajput/hellhound/internal/report"
+	"github.com/securewithharshitrajput/hellhound/internal/tech"
 	"github.com/securewithharshitrajput/hellhound/internal/wordlist"
 )
 
@@ -30,10 +32,15 @@ type Runner struct {
 	loginCheck     string
 	loginStart     engine.Response
 	sessionExpired bool
-	discMu         sync.Mutex // guards disc for the console goroutine
-	cfg            engine.Config
-	eng            *engine.Engine
-	em             *emitter
+	// techs are the technologies found; techNotFound the not-found answer
+	// used to find them (it also tells a check's real answer from a
+	// catch-all page).
+	techs        []tech.Detection
+	techNotFound engine.Response
+	discMu       sync.Mutex // guards disc for the console goroutine
+	cfg          engine.Config
+	eng          *engine.Engine
+	em           *emitter
 
 	ctx     context.Context // cancelled on Ctrl+C
 	scanCtx context.Context // also bounded by -max-time (discovery phases only)
@@ -321,22 +328,44 @@ func (r *Runner) Mine() {
 	}
 }
 
-// DetectTech fingerprints the stack (one homepage fetch, then zero further
-// cost) and merges the detected stacks' curated paths into the wordlist.
+// DetectTech identifies the technologies from the start page (already
+// fetched by Preflight) and one not-found answer, then adds the words of
+// the stacks it found.
 func (r *Runner) DetectTech() {
-	if r.scanCtx.Err() != nil || r.o.noTechMine {
+	if r.scanCtx.Err() != nil || r.o.noTechMine || r.o.techRules == nil {
 		return
 	}
-	detectedTechs := discover.DetectTech(r.scanCtx, r.eng, r.o.baseURL)
-	if len(detectedTechs) == 0 {
+	pages := []tech.Page{}
+	if r.pre.Err == nil && r.pre.Status != 0 {
+		pages = append(pages, tech.Page{URL: r.o.baseURL + "/", Header: r.pre.Header, Body: r.pre.Body})
+	}
+	nf := r.eng.Do(r.scanCtx, engine.Request{Method: "GET", URL: tech.ResolvePath(r.o.baseURL, techNotFoundPath)})
+	if nf.Err == nil {
+		r.techNotFound = nf
+		pages = append(pages, tech.Page{URL: nf.Req.URL, Header: nf.Header, Body: nf.Body})
+	}
+	r.techs = r.o.techRules.Analyze(pages...)
+	if n := r.o.techRules.Skipped; n > 0 && r.o.techRulesPath != "" {
+		ui.Printf("hellhound: -tech-rules: %d pattern(s) skipped (look-arounds and back-references are not supported by Go regular expressions)\n", n)
+	}
+	if len(r.techs) == 0 {
 		return
 	}
-	names := make([]string, len(detectedTechs))
-	for i, t := range detectedTechs {
-		names[i] = string(t)
+	var names []string
+	for _, d := range r.techs {
+		n := d.String()
+		if d.Confidence < techMinConfidence {
+			n += " (possible)"
+		}
+		names = append(names, n)
 	}
-	ui.Printf("hellhound: detected stack(s): %s\n", strings.Join(names, ", "))
-	if tw := discover.WordsForTechs(detectedTechs); len(tw) > 0 {
+	ui.Printf("hellhound: detected technologies: %s\n", strings.Join(names, ", "))
+	if r.o.explainCal {
+		for _, d := range r.techs {
+			ui.Printf("    %-22s confidence %3d%%  %s\n", d.String(), d.Confidence, report.Clean(strings.Join(d.Evidence, "; ")))
+		}
+	}
+	if tw := r.o.techRules.Words(r.techs, techMinConfidence); len(tw) > 0 {
 		before := len(r.words)
 		r.words = wordlist.Merge(r.words, tw)
 		if added := len(r.words) - before; added > 0 {
@@ -552,6 +581,7 @@ func (r *Runner) Summarize() {
 	}
 	r.rep = report.Build(o.target, r.listed)
 	r.rep.AddKnown(r.hiddenKnown)
+	r.rep.Technologies = r.techs
 	r.rep.AddCrawl(r.crawlResults, r.crawlForms)
 	r.rep.Passive = r.passiveLive
 	r.rep.Routes = r.crawlRoutes
@@ -582,6 +612,7 @@ func (r *Runner) Security() {
 	found := runSecurityScans(r.ctx, r.eng, r.o.baseURL, allResults, r.rootSens, r.interrupted)
 	found = append(found, discover.ClassifyForms(r.crawlForms)...)
 	found = append(found, discover.ClassifySourceMaps(r.crawlStats.SourceMaps)...)
+	found = append(found, r.techChecks()...)
 	r.rep.SecurityFindings = report.CleanFindings(found)
 }
 
@@ -608,6 +639,7 @@ func (r *Runner) Report() {
 
 	replayHits(ctx, r.cfg, o.replayProxy, r.results, r.crawlResults, r.passiveLive)
 
+	report.SARIFVersion = banner.Version
 	writeOutput("JSON", o.jsonOut, r.rep, report.WriteJSON)
 	writeOutput("CSV", o.csvOut, r.rep, report.WriteCSV)
 	writeOutput("SARIF", o.sarifOut, r.rep, report.WriteSARIF)

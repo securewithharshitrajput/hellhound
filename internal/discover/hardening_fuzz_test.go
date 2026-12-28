@@ -51,7 +51,6 @@ func FuzzTierAParsers(f *testing.F) {
 		}
 		redirectsExternally(loc)
 		parseAllowHeader(allow)
-		matchFingerprints([]byte(body), map[string][]string{"X-Powered-By": {allow}, "Set-Cookie": {loc}})
 		classifyHeaderSeverity(allow, loc)
 		describeHeader(allow, loc)
 		schemeAndHostOf(loc)

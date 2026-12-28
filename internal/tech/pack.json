@@ -1,0 +1,931 @@
+{
+ "_license": "MIT — part of hellhound (github.com/securewithharshitrajput/hellhound). Signals written for hellhound from each technology's own documented headers, cookies, generator tags and default error pages.",
+ "categories": {
+  "1": {
+   "name": "CMS"
+  },
+  "10": {
+   "name": "Cloud platform"
+  },
+  "11": {
+   "name": "Load balancer"
+  },
+  "2": {
+   "name": "Web framework"
+  },
+  "3": {
+   "name": "Web server"
+  },
+  "4": {
+   "name": "Programming language"
+  },
+  "5": {
+   "name": "CDN"
+  },
+  "6": {
+   "name": "JavaScript framework"
+  },
+  "7": {
+   "name": "Build tool"
+  },
+  "8": {
+   "name": "Cloud storage"
+  },
+  "9": {
+   "name": "Reverse proxy"
+  }
+ },
+ "technologies": {
+  "ASP.NET": {
+   "cats": [
+    2
+   ],
+   "checks": [
+    {
+     "match": "Application Trace|<title>Trace</title>",
+     "path": "/trace.axd",
+     "severity": "high",
+     "title": "ASP.NET trace viewer is public — recent requests with headers, cookies and form values"
+    },
+    {
+     "match": "Error Log for|ELMAH",
+     "path": "/elmah.axd",
+     "severity": "high",
+     "title": "ELMAH error log is public — exceptions with full request details, often session cookies"
+    }
+   ],
+   "cookies": {
+    "ASP.NET_SessionId": "",
+    "ASPXAUTH": ""
+   },
+   "headers": {
+    "X-AspNet-Version": "^(.+)$\\;version:\\1",
+    "X-AspNetMvc-Version": "",
+    "X-Powered-By": "^ASP\\.NET"
+   },
+   "html": [
+    "<input[^>]+name=\\\"__VIEWSTATE\\\"",
+    "<input[^>]+name=\\\"__EVENTVALIDATION\\\""
+   ],
+   "website": "https://dotnet.microsoft.com/apps/aspnet",
+   "words": [
+    "trace.axd",
+    "elmah.axd",
+    "web.config",
+    "web.config.bak",
+    "ScriptResource.axd",
+    "WebResource.axd",
+    "Reserved.ReportViewerWebControl.axd",
+    "bin/",
+    "App_Data/"
+   ]
+  },
+  "Amazon ALB": {
+   "cats": [
+    11
+   ],
+   "cookies": {
+    "AWSALB": "",
+    "AWSALBCORS": "",
+    "AWSALBTG": ""
+   },
+   "headers": {
+    "Server": "^awselb/([\\d.]+)\\;version:\\1"
+   },
+   "implies": "Amazon Web Services",
+   "website": "https://aws.amazon.com/elasticloadbalancing/"
+  },
+  "Amazon CloudFront": {
+   "cats": [
+    5
+   ],
+   "headers": {
+    "Via": "\\(CloudFront\\)$",
+    "X-Amz-Cf-Id": "",
+    "X-Amz-Cf-Pop": "",
+    "X-Cache": "cloudfront"
+   },
+   "implies": "Amazon Web Services",
+   "website": "https://aws.amazon.com/cloudfront/"
+  },
+  "Amazon S3": {
+   "cats": [
+    8
+   ],
+   "checks": [
+    {
+     "match": "<ListBucketResult xmlns=\\\"http://s3\\.amazonaws\\.com/",
+     "path": "/",
+     "severity": "high",
+     "title": "The S3 bucket is publicly listable — anyone can enumerate (and download) every object"
+    }
+   ],
+   "headers": {
+    "Server": "^AmazonS3$"
+   },
+   "html": [
+    "<ListBucketResult xmlns=\\\"http://s3\\.amazonaws\\.com/",
+    "<Error><Code>(?:NoSuchKey|AccessDenied|NoSuchBucket)</Code>.*<RequestId>\\;confidence:50"
+   ],
+   "implies": "Amazon Web Services",
+   "website": "https://aws.amazon.com/s3/"
+  },
+  "Amazon Web Services": {
+   "cats": [
+    10
+   ],
+   "headers": {
+    "X-Amz-Request-Id": "\\;confidence:50",
+    "X-Amzn-Requestid": "\\;confidence:50",
+    "X-Amzn-Trace-Id": "\\;confidence:50"
+   },
+   "website": "https://aws.amazon.com"
+  },
+  "Apache HTTP Server": {
+   "cats": [
+    3
+   ],
+   "headers": {
+    "Server": "^Apache(?:/([\\d.]+))?(?:\\s|$)\\;version:\\1"
+   },
+   "html": [
+    "<address>Apache(?:/([\\d.]+))? Server at\\;version:\\1"
+   ],
+   "website": "https://httpd.apache.org",
+   "words": [
+    "server-status",
+    "server-info",
+    ".htaccess",
+    ".htpasswd",
+    "cgi-bin/",
+    "icons/"
+   ]
+  },
+  "Apache Tomcat": {
+   "cats": [
+    3
+   ],
+   "checks": [
+    {
+     "match": "Tomcat Manager|tomcat-users\\.xml",
+     "path": "/manager/html",
+     "severity": "low",
+     "status": [
+      200,
+      401,
+      403
+     ],
+     "title": "Tomcat manager application is reachable — a login away from deploying code"
+    }
+   ],
+   "headers": {
+    "Server": "^Apache-Coyote(?:/([\\d.]+))?"
+   },
+   "html": [
+    "<h3>Apache Tomcat/([\\d.]+)</h3>\\;version:\\1",
+    "<title>Apache Tomcat/([\\d.]+)\\;version:\\1"
+   ],
+   "implies": "Java",
+   "website": "https://tomcat.apache.org",
+   "words": [
+    "manager/html",
+    "host-manager/html",
+    "manager/status",
+    "examples/",
+    "docs/"
+   ]
+  },
+  "Caddy": {
+   "cats": [
+    3,
+    9
+   ],
+   "headers": {
+    "Server": "^Caddy$"
+   },
+   "website": "https://caddyserver.com"
+  },
+  "Cloudflare": {
+   "cats": [
+    5
+   ],
+   "cookies": {
+    "__cf_bm": "",
+    "__cflb": "",
+    "cf_clearance": ""
+   },
+   "headers": {
+    "Cf-Cache-Status": "",
+    "Cf-Ray": "",
+    "Server": "^cloudflare$"
+   },
+   "website": "https://www.cloudflare.com",
+   "words": [
+    "cdn-cgi/trace"
+   ]
+  },
+  "Django": {
+   "cats": [
+    2
+   ],
+   "checks": [
+    {
+     "match": "You're seeing this error because you have <code>DEBUG = True</code>",
+     "path": "/hellhound-not-found-check",
+     "severity": "high",
+     "status": [
+      404,
+      500
+     ],
+     "title": "Django runs with DEBUG = True — error pages show settings, every URL pattern and source code"
+    },
+    {
+     "match": "<title>[^<]*Django[^<]*</title>|id=\\\"site-name\\\"><a href=\\\"/admin/\\\">Django administration",
+     "path": "/admin/login/",
+     "severity": "info",
+     "title": "Django admin login is reachable"
+    }
+   ],
+   "cookies": {
+    "csrftoken": "\\;confidence:50",
+    "django_language": ""
+   },
+   "html": [
+    "<input[^>]+name=[\\\"']csrfmiddlewaretoken",
+    "You're seeing this error because you have <code>DEBUG = True</code>",
+    "__admin_media_prefix__"
+   ],
+   "implies": "Python",
+   "website": "https://www.djangoproject.com",
+   "words": [
+    "admin",
+    "admin/login/",
+    "admin/password_reset/",
+    "accounts/login/",
+    "accounts/password_reset/",
+    "__debug__/",
+    "static/admin/",
+    "api-auth/",
+    "swagger/",
+    "redoc/"
+   ]
+  },
+  "Drupal": {
+   "cats": [
+    1
+   ],
+   "checks": [
+    {
+     "match": "(?m)^Drupal \\d+\\.\\d+",
+     "path": "/CHANGELOG.txt",
+     "severity": "low",
+     "title": "Drupal CHANGELOG.txt is public — it gives the exact version, for matching known vulnerabilities"
+    },
+    {
+     "match": "(?m)^Drupal \\d+\\.\\d+",
+     "path": "/core/CHANGELOG.txt",
+     "severity": "low",
+     "title": "Drupal CHANGELOG.txt is public — it gives the exact version, for matching known vulnerabilities"
+    }
+   ],
+   "headers": {
+    "X-Drupal-Cache": "",
+    "X-Drupal-Dynamic-Cache": "",
+    "X-Generator": "^Drupal(?: ([\\d.]+))?\\;version:\\1"
+   },
+   "html": [
+    "jQuery\\.extend\\(Drupal\\.settings",
+    "data-drupal-selector=",
+    "<script[^>]+data-drupal-selector=\"drupal-settings-json\""
+   ],
+   "implies": "PHP",
+   "meta": {
+    "generator": "^Drupal(?: ([\\d.]+))?\\;version:\\1"
+   },
+   "scriptSrc": [
+    "/(?:core/)?misc/drupal\\.js"
+   ],
+   "website": "https://www.drupal.org",
+   "words": [
+    "user/login",
+    "user/register",
+    "user/password",
+    "admin/config",
+    "CHANGELOG.txt",
+    "core/CHANGELOG.txt",
+    "update.php",
+    "install.php",
+    "core/install.php",
+    "node/1",
+    "sites/default/files",
+    "sites/default/settings.php"
+   ]
+  },
+  "Express": {
+   "cats": [
+    2
+   ],
+   "headers": {
+    "X-Powered-By": "^Express$"
+   },
+   "implies": "Node.js",
+   "website": "https://expressjs.com"
+  },
+  "FastAPI": {
+   "cats": [
+    2
+   ],
+   "checks": [
+    {
+     "match": "swagger-ui|SwaggerUIBundle",
+     "path": "/docs",
+     "severity": "info",
+     "title": "FastAPI interactive API documentation (/docs) is public"
+    }
+   ],
+   "html": [
+    "<title>[^<]*FastAPI[^<]*- Swagger UI</title>",
+    "^\\{\"detail\":\"Not Found\"\\}$\\;confidence:50"
+   ],
+   "implies": "Python",
+   "website": "https://fastapi.tiangolo.com",
+   "words": [
+    "docs",
+    "redoc",
+    "openapi.json",
+    "docs/oauth2-redirect",
+    "api/v1/",
+    "health"
+   ]
+  },
+  "Flask": {
+   "cats": [
+    2
+   ],
+   "html": [
+    "<title>404 Not Found</title>\\s*<h1>Not Found</h1>\\s*<p>The requested URL was not found on the server\\. If you entered the URL manually please check your spelling and try again\\.</p>\\;confidence:50"
+   ],
+   "implies": "Python",
+   "website": "https://flask.palletsprojects.com",
+   "words": [
+    "console",
+    "static/",
+    "admin/",
+    "api/",
+    "debug",
+    "debugger"
+   ]
+  },
+  "Gunicorn": {
+   "cats": [
+    3
+   ],
+   "headers": {
+    "Server": "gunicorn(?:/([\\d.]+))?\\;version:\\1"
+   },
+   "implies": "Python",
+   "website": "https://gunicorn.org"
+  },
+  "Java": {
+   "cats": [
+    4
+   ],
+   "cookies": {
+    "JSESSIONID": ""
+   },
+   "headers": {
+    "X-Powered-By": "(?:Servlet|JSP)/?([\\d.]+)?\\;version:\\1"
+   },
+   "website": "https://www.java.com"
+  },
+  "Joomla": {
+   "cats": [
+    1
+   ],
+   "checks": [
+    {
+     "match": "<version>\\s*\\d+\\.\\d+[\\d.]*\\s*</version>",
+     "path": "/administrator/manifests/files/joomla.xml",
+     "severity": "low",
+     "title": "Joomla manifest is public — it gives the exact version, for matching known vulnerabilities"
+    }
+   ],
+   "headers": {
+    "X-Content-Encoded-By": "Joomla!? ([\\d.]+)\\;version:\\1"
+   },
+   "html": [
+    "<script[^>]+/media/(?:jui|system)/js/",
+    "/components/com_[a-z]+/"
+   ],
+   "implies": "PHP",
+   "meta": {
+    "generator": "Joomla!?(?: ([\\d.]+))?\\;version:\\1"
+   },
+   "website": "https://www.joomla.org",
+   "words": [
+    "administrator",
+    "administrator/index.php",
+    "administrator/manifests/files/joomla.xml",
+    "configuration.php",
+    "configuration.php.bak",
+    "cache",
+    "logs",
+    "tmp",
+    "language/en-GB/en-GB.xml"
+   ]
+  },
+  "Laravel": {
+   "cats": [
+    2
+   ],
+   "checks": [
+    {
+     "match": "\"can_execute_commands\"\\s*:",
+     "path": "/_ignition/health-check",
+     "severity": "high",
+     "title": "Laravel Ignition debug endpoint is reachable — debug mode is on (and old versions allow remote code execution)"
+    },
+    {
+     "match": "<title>[^<]*Telescope|/vendor/telescope/",
+     "path": "/telescope",
+     "severity": "high",
+     "title": "Laravel Telescope is public — it records requests, queries, sessions and exceptions"
+    },
+    {
+     "match": "(?m)^\\[\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\] \\w+\\.(?:ERROR|WARNING|INFO|DEBUG):",
+     "path": "/storage/logs/laravel.log",
+     "severity": "high",
+     "title": "Laravel log file is public — it holds stack traces and often data"
+    },
+    {
+     "match": "<title>[^<]*Horizon|/vendor/horizon/",
+     "path": "/horizon",
+     "severity": "medium",
+     "title": "Laravel Horizon dashboard is public — it shows queued jobs and their data"
+    }
+   ],
+   "cookies": {
+    "laravel_session": ""
+   },
+   "implies": "PHP",
+   "website": "https://laravel.com",
+   "words": [
+    "telescope",
+    "horizon",
+    "nova",
+    "_ignition/health-check",
+    "storage/logs/laravel.log",
+    ".env",
+    "api/documentation",
+    "sanctum/csrf-cookie"
+   ]
+  },
+  "Microsoft IIS": {
+   "cats": [
+    3
+   ],
+   "headers": {
+    "Server": "^Microsoft-IIS(?:/([\\d.]+))?\\;version:\\1"
+   },
+   "website": "https://www.iis.net",
+   "words": [
+    "aspnet_client/",
+    "iisstart.htm"
+   ]
+  },
+  "Next.js": {
+   "cats": [
+    6
+   ],
+   "headers": {
+    "X-Nextjs-Cache": "",
+    "X-Nextjs-Matched-Path": "",
+    "X-Nextjs-Prerender": "",
+    "X-Powered-By": "^Next\\.js ?([\\d.]+)?\\;version:\\1"
+   },
+   "html": [
+    "<script[^>]+id=\\\"__NEXT_DATA__\\\"",
+    "/_next/static/"
+   ],
+   "implies": [
+    "React",
+    "Node.js"
+   ],
+   "scriptSrc": [
+    "/_next/static/"
+   ],
+   "website": "https://nextjs.org",
+   "words": [
+    "_next/static/",
+    "_next/data/",
+    "api/",
+    "api/auth/session",
+    "api/health",
+    "_next/image"
+   ]
+  },
+  "Nginx": {
+   "cats": [
+    3,
+    9
+   ],
+   "checks": [
+    {
+     "match": "Active connections:\\s*\\d+",
+     "path": "/nginx_status",
+     "severity": "low",
+     "title": "nginx stub_status is public — it shows live connection counts"
+    }
+   ],
+   "headers": {
+    "Server": "^nginx(?:/([\\d.]+))?\\;version:\\1"
+   },
+   "html": [
+    "<center>nginx(?:/([\\d.]+))?</center>\\;version:\\1"
+   ],
+   "website": "https://nginx.org",
+   "words": [
+    "nginx_status",
+    "status",
+    "nginx.conf"
+   ]
+  },
+  "Node.js": {
+   "cats": [
+    4
+   ],
+   "website": "https://nodejs.org",
+   "words": [
+    ".env",
+    "package.json",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "server.js",
+    "app.js",
+    "config.json",
+    ".npmrc"
+   ]
+  },
+  "Nuxt": {
+   "cats": [
+    6
+   ],
+   "headers": {
+    "X-Powered-By": "^Nuxt"
+   },
+   "html": [
+    "<div[^>]+id=\\\"__nuxt\\\"",
+    "window\\.__NUXT__",
+    "id=\\\"__NUXT_DATA__\\\""
+   ],
+   "implies": [
+    "Vue.js",
+    "Node.js"
+   ],
+   "scriptSrc": [
+    "/_nuxt/"
+   ],
+   "website": "https://nuxt.com",
+   "words": [
+    "_nuxt/",
+    "api/",
+    "__nuxt_error",
+    "_payload.json"
+   ]
+  },
+  "PHP": {
+   "cats": [
+    4
+   ],
+   "checks": [],
+   "cookies": {
+    "PHPSESSID": ""
+   },
+   "headers": {
+    "Server": "PHP/([\\d.]+)\\;version:\\1",
+    "X-Powered-By": "PHP(?:/([\\d.]+))?\\;version:\\1"
+   },
+   "url": "\\.php(?:$|\\?)",
+   "website": "https://www.php.net",
+   "words": [
+    "info.php",
+    "phpinfo.php",
+    "test.php",
+    "config.php",
+    "config.php.bak",
+    "debug.php",
+    "composer.json",
+    "composer.lock",
+    "vendor/"
+   ]
+  },
+  "Python": {
+   "cats": [
+    4
+   ],
+   "headers": {
+    "Server": "(?:^|\\s)Python/([\\d.]+)\\;version:\\1"
+   },
+   "website": "https://www.python.org"
+  },
+  "React": {
+   "cats": [
+    6
+   ],
+   "html": [
+    "<[^>]+data-reactroot",
+    "<div id=\\\"root\\\"></div>\\;confidence:25"
+   ],
+   "website": "https://react.dev"
+  },
+  "Ruby": {
+   "cats": [
+    4
+   ],
+   "headers": {
+    "Server": "(?:^|\\s)Ruby/([\\d.]+)\\;version:\\1"
+   },
+   "website": "https://www.ruby-lang.org"
+  },
+  "Ruby on Rails": {
+   "cats": [
+    2
+   ],
+   "checks": [
+    {
+     "match": "Rails version|Ruby version",
+     "path": "/rails/info/properties",
+     "severity": "high",
+     "title": "Rails info pages are public — the application runs in development mode (versions, paths, environment)"
+    },
+    {
+     "match": "<h2[^>]*>\\s*Routes|<th>Helper</th>",
+     "path": "/rails/info/routes",
+     "severity": "high",
+     "title": "Rails route list is public — every endpoint of the application, in development mode"
+    }
+   ],
+   "headers": {
+    "X-Powered-By": "Phusion Passenger\\;confidence:50",
+    "X-Runtime": "^[\\d.]+$\\;confidence:50"
+   },
+   "implies": "Ruby",
+   "meta": {
+    "csrf-param": "^authenticity_token$"
+   },
+   "scriptSrc": [
+    "rails-ujs",
+    "/assets/application-[0-9a-f]{32,64}\\.js"
+   ],
+   "website": "https://rubyonrails.org",
+   "words": [
+    "rails/info/routes",
+    "rails/info/properties",
+    "rails/mailers",
+    "rails/db",
+    "assets",
+    "config/database.yml",
+    "config/secrets.yml",
+    "config/master.key",
+    "log/development.log",
+    "log/production.log",
+    "sidekiq",
+    "cable"
+   ]
+  },
+  "Spring Boot": {
+   "cats": [
+    2
+   ],
+   "checks": [
+    {
+     "match": "\"_links\"\\s*:\\s*\\{",
+     "path": "/actuator",
+     "severity": "medium",
+     "title": "Spring Boot actuator index is public — it lists the management endpoints this application exposes"
+    },
+    {
+     "match": "\"dispatcherServlet|\"mappings\"\\s*:",
+     "path": "/actuator/mappings",
+     "severity": "medium",
+     "title": "Spring Boot actuator /mappings is public — every route of the application with its handler"
+    },
+    {
+     "match": "\"contexts\"\\s*:\\s*\\{",
+     "path": "/actuator/configprops",
+     "severity": "medium",
+     "title": "Spring Boot actuator /configprops is public — configuration properties, sometimes credentials"
+    },
+    {
+     "match": "\"threads\"\\s*:\\s*\\[",
+     "path": "/actuator/threaddump",
+     "severity": "medium",
+     "title": "Spring Boot actuator /threaddump is public — internal class names and running code paths"
+    }
+   ],
+   "headers": {
+    "X-Application-Context": ""
+   },
+   "html": [
+    "<h1>Whitelabel Error Page</h1>",
+    "\"status\"\\s*:\\s*404\\s*,\\s*\"error\"\\s*:\\s*\"Not Found\"\\s*,\\s*\"(?:message|path)\"\\;confidence:50"
+   ],
+   "implies": "Java",
+   "website": "https://spring.io/projects/spring-boot",
+   "words": [
+    "actuator",
+    "actuator/health",
+    "actuator/info",
+    "actuator/env",
+    "actuator/beans",
+    "actuator/mappings",
+    "actuator/configprops",
+    "actuator/heapdump",
+    "actuator/threaddump",
+    "actuator/loggers",
+    "actuator/metrics",
+    "actuator/httptrace",
+    "actuator/prometheus",
+    "api-docs",
+    "v2/api-docs",
+    "v3/api-docs",
+    "swagger-ui.html",
+    "swagger-ui/index.html"
+   ]
+  },
+  "Symfony": {
+   "cats": [
+    2
+   ],
+   "checks": [
+    {
+     "match": "Symfony Profiler|<title>[^<]*Profiler",
+     "path": "/_profiler",
+     "severity": "high",
+     "title": "Symfony profiler is public — request history with headers, sessions, environment variables and credentials"
+    }
+   ],
+   "cookies": {
+    "sf_redirect": ""
+   },
+   "headers": {
+    "X-Debug-Token": "",
+    "X-Debug-Token-Link": ""
+   },
+   "html": [
+    "<div[^>]+class=\\\"sf-toolbar",
+    "Symfony Web Debug Toolbar"
+   ],
+   "implies": "PHP",
+   "website": "https://symfony.com",
+   "words": [
+    "_profiler",
+    "_profiler/phpinfo",
+    "_wdt",
+    "app_dev.php",
+    "config.php",
+    "_error/404"
+   ]
+  },
+  "Uvicorn": {
+   "cats": [
+    3
+   ],
+   "headers": {
+    "Server": "^uvicorn"
+   },
+   "implies": [
+    "Python",
+    "FastAPI\\;confidence:50"
+   ],
+   "website": "https://www.uvicorn.org"
+  },
+  "Vite": {
+   "cats": [
+    7
+   ],
+   "checks": [
+    {
+     "match": "createHotContext|import\\.meta\\.hot|__HMR_",
+     "path": "/@vite/client",
+     "severity": "medium",
+     "title": "A Vite development server is answering — it serves the source tree and is not meant for production"
+    }
+   ],
+   "html": [
+    "<script type=\\\"module\\\"[^>]+src=\\\"/@vite/client\\\""
+   ],
+   "scriptSrc": [
+    "/@vite/client",
+    "/assets/index-[A-Za-z0-9_-]{8}\\.js$\\;confidence:50"
+   ],
+   "website": "https://vitejs.dev",
+   "words": [
+    "@vite/client",
+    "assets/",
+    "vite.config.js",
+    "vite.config.ts"
+   ]
+  },
+  "Vue.js": {
+   "cats": [
+    6
+   ],
+   "html": [
+    "<[^>]+\\sdata-v-[0-9a-f]{8}",
+    "<div id=\\\"app\\\"></div>\\;confidence:25"
+   ],
+   "website": "https://vuejs.org"
+  },
+  "Werkzeug": {
+   "cats": [
+    3
+   ],
+   "checks": [
+    {
+     "match": "Werkzeug (?:powered traceback interpreter|Debugger)|__debugger__|CONSOLE_MODE\\s*=\\s*true",
+     "path": "/console",
+     "severity": "high",
+     "title": "Werkzeug interactive debugger console is reachable — it runs Python code on the server (remote code execution)"
+    }
+   ],
+   "headers": {
+    "Server": "Werkzeug(?:/([\\d.]+))?\\;version:\\1"
+   },
+   "implies": [
+    "Python",
+    "Flask\\;confidence:50"
+   ],
+   "website": "https://werkzeug.palletsprojects.com",
+   "words": [
+    "console"
+   ]
+  },
+  "WordPress": {
+   "cats": [
+    1
+   ],
+   "checks": [
+    {
+     "match": "^\\s*\\[\\s*\\{[^\\]]*\"slug\"\\s*:",
+     "path": "/wp-json/wp/v2/users",
+     "severity": "low",
+     "title": "WordPress REST API lists user accounts — their login names help password attacks"
+    },
+    {
+     "match": "PHP (?:Fatal error|Warning|Notice|Deprecated):",
+     "path": "/wp-content/debug.log",
+     "severity": "medium",
+     "title": "WordPress debug log is public — it shows file paths, plugin errors and sometimes data"
+    },
+    {
+     "match": "XML-RPC server accepts POST requests only",
+     "path": "/xmlrpc.php",
+     "severity": "low",
+     "title": "WordPress XML-RPC is enabled — it allows many password guesses per request (system.multicall)"
+    }
+   ],
+   "cookies": {
+    "wordpress_test_cookie": ""
+   },
+   "headers": {
+    "Link": "rel=\"https://api\\.w\\.org/\"",
+    "X-Pingback": "/xmlrpc\\.php$"
+   },
+   "html": [
+    "/wp-content/(?:themes|plugins|uploads)/",
+    "<link[^>]+/wp-includes/"
+   ],
+   "implies": "PHP",
+   "meta": {
+    "generator": "^WordPress(?: ([\\d.]+))?\\;version:\\1"
+   },
+   "scriptSrc": [
+    "/wp-(?:content|includes)/",
+    "wp-embed\\.min\\.js"
+   ],
+   "website": "https://wordpress.org",
+   "words": [
+    "wp-admin",
+    "wp-login.php",
+    "wp-config.php",
+    "wp-config.php.bak",
+    "wp-config.php.old",
+    "xmlrpc.php",
+    "wp-cron.php",
+    "wp-content",
+    "wp-content/plugins",
+    "wp-content/uploads",
+    "wp-content/debug.log",
+    "wp-json",
+    "wp-json/wp/v2/users",
+    "wp-admin/admin-ajax.php",
+    "wp-admin/install.php",
+    "wp-admin/upgrade.php",
+    "wp-trackback.php",
+    "readme.html"
+   ]
+  }
+ }
+}

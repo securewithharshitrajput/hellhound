@@ -215,14 +215,6 @@ func TestDetectDirListingRejectsWeakLookalikes(t *testing.T) {
 	}
 }
 
-func TestMatchFingerprintsNoFalseStackOnPlainPages(t *testing.T) {
-	body := []byte(`<html><body><p>We moved our blog from WordPress to a static site. See spring.io for the Spring docs.
-	Cookies: XSRF-TOKEN is set by our Angular app.</p></body></html>`)
-	if got := matchFingerprints(body, map[string][]string{"Server": {"nginx"}}); len(got) != 0 {
-		t.Errorf("prose mentioning products was fingerprinted as %v", got)
-	}
-}
-
 // TestScanSensitiveEvidenceNeverContainsSecretValues: evidence ends up in
 // terminals, tickets and CI uploads, so it must name what was found without
 // repeating the secret.

@@ -37,8 +37,8 @@ Pure brute force (ffuf) and pure crawling (katana) both treat every endpoint the
 | Link crawling | katana crawls, ffuf can't | **Both, and they feed each other**: calibrated fuzzing *and* same-origin multi-hop crawling (`-crawl`) — a page reached by following a link also seeds the fuzz wordlist, so each phase strengthens the other |
 | Mid-scan blocking | floods findings when a WAF/bot-wall kicks in partway | **Detects the hit-rate spike, re-calibrates against the target's new behavior, and drops the block-page flood** — the Vercel failure, handled automatically |
 | **Dangerous classification** | discovers endpoints and stops | **Tier-A security checks**: exposed `.env` / `.git/config` / backup SQL / private keys (HIGH), directory listings, open-redirects, dangerous HTTP methods (OPTIONS → PUT/DELETE/PATCH/TRACE) (MEDIUM), framework-version headers (LOW) — findings land in the same report with severity labels so you triage the dangerous stuff first |
-| **Tech-aware wordlists** | one static list for every target | **Auto-detects the stack** (WordPress, Drupal, Joomla, Django, Rails, Laravel, Spring Boot, ASP.NET, PHP, Node) from one homepage fetch, then injects a curated path list for each (e.g. `/actuator/*` for Spring, `/rails/info/routes` for Rails, `wp-admin` / `xmlrpc.php` for WordPress) |
-| Output | text / JSON | text, JSON, **CSV, and SARIF 2.1.0** (CI / GitHub code scanning) — SARIF rules split per finding type so a GitHub dashboard shows the real problems in red, discovery noise in gray |
+| **Tech-aware wordlists** | one static list for every target | **Identifies the stack** from data-driven, Wappalyzer-format rules — 35 built-in (CMS, frameworks, servers, CDNs, AWS), plus any Wappalyzer rules file you load — with version and confidence, then adds the paths that only matter on that stack (`/actuator/*` for Spring Boot, `/rails/info/routes` for Rails, `_profiler` for Symfony) and runs its stack-specific checks |
+| Output | text / JSON | text, JSON, **CSV, and SARIF 2.1.0** (CI / GitHub code scanning) — one SARIF rule per finding type with GitHub's `security-severity`, deduplicated results with stable fingerprints; every finding carries the calibration stage that decided it and a confidence level |
 | Engagement fit | ffuf has `-x`/`-rate`; katana limited | **Proxy (`-x`) for Burp/ZAP + true requests/sec rate limit (`-rate`)** to stay under WAF/bot thresholds |
 | Resilience | — | Survives WAF deny pages, redirect-everything proxies, dead targets, and malformed input *by design*, not by luck (see [Testing](#testing)) |
 
@@ -61,7 +61,7 @@ On the classic site hellhound also classifies what it found — 5 sensitive file
 
 Raw speed, plain 404 server, 30,000 words, no recursion: hellhound ≈ 90,000 req/s, ffuf ≈ 47,000 req/s.
 
-Where they are still ahead: ffuf's console can change any filter mid-scan (hellhound's pauses, re-rates and promotes filtered clusters); katana's browser clicks through pages and submits POST/JS-driven forms, which hellhound's `-render` never does by design (it blocks every write the page attempts); katana can log in by itself from a username and password, where hellhound takes the session you give it; and katana has Wappalyzer-scale technology detection. On the soft-404 site hellhound takes 0.5s to ffuf's 0.2s — ffuf is faster only because it filters nothing (3,605 false positives); hellhound took 4.6s before a per-response regex compile was removed.
+Where they are still ahead: ffuf's console can change any filter mid-scan (hellhound's pauses, re-rates and promotes filtered clusters); katana's browser clicks through pages and submits POST/JS-driven forms, which hellhound's `-render` never does by design (it blocks every write the page attempts); katana can log in by itself from a username and password, where hellhound takes the session you give it; and katana ships thousands of technology signatures where hellhound's built-in pack has 35 (load a Wappalyzer-format rules directory with `-tech-rules` for more). On the soft-404 site hellhound takes 0.5s to ffuf's 0.2s — ffuf is faster only because it filters nothing (3,605 false positives); hellhound took 4.6s before a per-response regex compile was removed.
 
 ## How calibration actually works
 
@@ -158,8 +158,8 @@ Sample run:
 ```
 hellhound: mining robots.txt + homepage + linked JS for target-derived words...
 hellhound: mined 3 additional word(s) from the target itself
-hellhound: detected stack(s): wordpress, php
-hellhound: injected 24 tech-specific word(s)
+hellhound: detected technologies: Nginx 1.24.0, WordPress 6.4.2, PHP
+hellhound: injected 18 tech-specific word(s)
 hellhound: calibrating + scanning http://target.tld with 115 words x 2 extensions (depth=2, concurrency=40)
 hellhound: done in 591ms, sent 13208 requests (0 backoff pauses)
 
@@ -231,7 +231,8 @@ The banner at the top is randomized per run (Metasploit-style rotating tips) and
 | `-crawl-depth` | `3` | Max link-following depth when `-crawl` is set |
 | `-crawl-max` | `500` | Max total pages to fetch when `-crawl` is set |
 | `-no-mine` | `false` | Skip mining robots.txt/homepage/JS for target-derived words |
-| `-no-tech` | `false` | Skip tech-stack fingerprinting + tech-specific wordlist injection |
+| `-no-tech` | `false` | Skip technology detection, its words and its checks |
+| `-tech-rules` | — | Extra technology rules in Wappalyzer format: a `.json` file, or a directory of them with `categories.json` (see [Technology detection](#technology-detection)) |
 | `-no-security` | `false` | Skip Tier-A security checks (sensitive files, dir listing, dangerous HTTP methods, open-redirect, info-disclosure headers) |
 | `-no-banner` | `false` | Suppress the startup banner |
 | `-no-color` | `false` | Plain output without colours. Colour is only used on a terminal anyway (never in files, pipes or JSON/CSV/SARIF); `NO_COLOR=1` does the same, `FORCE_COLOR=1` forces it on (e.g. for `| less -R`) |
@@ -302,6 +303,8 @@ Hellhound classifies each endpoint it discovers against a dedicated set of secur
 | **monitoring / debug endpoints** | `/metrics` (Prometheus), `/actuator/env` and `/actuator/heapdump` (Spring Boot), `/server-status`, `/server-info`, `/phpinfo.php` — each confirmed by content, not just a `200` | MEDIUM / HIGH |
 | **headers / CORS** | On the start page: CORS that reflects any Origin with credentials, or trusts `null` (HIGH); no clickjacking protection or the obsolete `X-Frame-Options: ALLOW-FROM`; HTTPS without HSTS; `Permissions-Policy` granting camera/microphone/geolocation to `*`; session cookies without `Secure`/`HttpOnly` (LOW); no CSP, no `nosniff` (INFO) | HIGH / LOW / INFO |
 | **info-disclosure** | `Server`, `X-Powered-By`, `X-AspNet-Version`, `X-Rails-Version`, `X-Generator`, `X-Application-Context`, etc. — deduplicated per host so a 10,000-request scan doesn't flood with the same banner | LOW / INFO |
+| **source-map** | A public JavaScript source map (see [Bundles, chunks and source maps](#bundles-chunks-and-source-maps)) | MEDIUM with embedded source, else LOW |
+| **tech-exposure** | A debug, admin or status endpoint of the detected stack — Spring actuator, Laravel Ignition/Telescope, Symfony profiler, Django `DEBUG`, Werkzeug console, Rails info, ASP.NET trace (see [Technology detection](#technology-detection)) | HIGH / MEDIUM / LOW |
 
 These checks are built to stay quiet on targets that answer `200` for everything (single-page apps, WAF block pages, catch-all routers):
 
@@ -310,6 +313,37 @@ These checks are built to stay quiet on targets that answer `200` for everything
 - **open-redirect** requires the `Location` host to be the canary itself — a same-site bounce that carries the parameter along (`/login?next=...`) is not flagged.
 - **info-disclosure** reports per-response values (`X-Runtime`, `X-Varnish`, `Via`, ...) once per host.
 - Evidence never repeats secret values: env files list variable names only, and excerpts stop at the matched marker.
+
+### Technology detection
+
+hellhound identifies the stack from answers it already has: the start page and one request for a page that does not exist (error pages name their server and framework more readily than anything else — nginx's footer, Spring's Whitelabel page, Django's debug page, FastAPI's `{"detail":"Not Found"}`). Rules match response headers, cookie *names* (a cookie's value is never read into a report), `<meta>` tags, the HTML, script URLs and the URL, in the Wappalyzer format: versions come from capture groups (`nginx/1.25.3` → `Nginx 1.25.3`), each match adds to a 0–100 confidence, and a technology implies others (`Laravel` → `PHP`, `Next.js` → `React`, `Node.js`).
+
+The built-in pack — written for hellhound, MIT-licensed like the rest of the code — covers WordPress, Drupal, Joomla, Django, Flask/Werkzeug, FastAPI/Uvicorn, Rails, Laravel, Symfony, Spring Boot, ASP.NET, Express, Next.js, Nuxt, Vite, React, Vue, Nginx, Apache httpd, Tomcat, IIS, Caddy, Cloudflare, CloudFront, S3, ALB and the languages beneath them. For more, point `-tech-rules` at Wappalyzer-format rules (a file, or a directory of `a.json`…`z.json` with `categories.json`); patterns Go's regular expressions cannot compile (look-arounds) are skipped and counted.
+
+A detection at 50% confidence or more brings that stack's words into the fuzzing and runs its checks — read-only GET requests that report a **tech-exposure** finding only when the answer carries the exposure's own marker (and is not the site's catch-all page):
+
+| Stack | Checks |
+|---|---|
+| Spring Boot | `/actuator` index, `/actuator/mappings`, `/actuator/configprops`, `/actuator/threaddump` (`/actuator/env` and `/heapdump` are sensitive-file checks) |
+| Laravel | Ignition `/_ignition/health-check`, Telescope, Horizon, `storage/logs/laravel.log` |
+| Symfony | the `/_profiler` |
+| Django | `DEBUG = True` on the error page, the admin login |
+| Werkzeug / Flask | the interactive debugger `/console` |
+| Rails | `/rails/info/properties`, `/rails/info/routes` (development mode) |
+| ASP.NET | `trace.axd`, `elmah.axd` |
+| WordPress | REST API user listing, public `debug.log`, XML-RPC |
+| Drupal / Joomla | version-revealing `CHANGELOG.txt` / manifest |
+| Vite | a development server answering in production |
+| nginx / Tomcat | `stub_status`, the manager application |
+| Amazon S3 | a publicly listable bucket |
+
+Detected technologies appear in the text output (one line; `-explain-cal` adds each one's confidence and evidence), in JSON (`technologies`), as `technology` rows in CSV, and in the SARIF run properties.
+
+### Report formats
+
+- **JSON**: every finding has `stage` (the calibration check that decided it, e.g. `no-baseline-match`, `new-redirect`) and `confidence` — `high` when the answer matches no not-found shape at all, `medium` for a new redirect or a cluster you promoted, `low` when the directory could not be calibrated. A `summary` object counts findings, clusters, findings by confidence and by severity, technologies, and (with `-explain-cal`) the responses filtered out. `-explain-cal` also adds each finding's full `calibration` evidence.
+- **CSV**: one row per finding with `confidence`, `stage`, `cluster` and `cluster_size` columns; security findings and technologies as their own rows.
+- **SARIF 2.1.0**: one rule per finding type, with a default level and GitHub's `security-severity` (from the most severe finding of that type); each result names its rule by id and index, carries `partialFingerprints` so the same exposure is recognised across runs, and properties (status, confidence, stage, cluster size, severity). Identical findings are written once.
 
 Hellhound also refuses to "scan" a target it cannot reach: an unreachable host or a URL without `http://`/`https://` ends the run with an error and a non-zero exit code instead of a clean-looking `0 findings`.
 

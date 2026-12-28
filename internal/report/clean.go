@@ -64,13 +64,19 @@ func unsafeRune(r rune, size int) bool {
 }
 
 // CleanFindings returns findings with every text field passed through Clean.
+// Exact repeats (two checks reporting the same thing) are kept once.
 func CleanFindings(in []discover.SecurityFinding) []discover.SecurityFinding {
-	out := make([]discover.SecurityFinding, len(in))
-	for i, f := range in {
+	out := make([]discover.SecurityFinding, 0, len(in))
+	seen := make(map[discover.SecurityFinding]bool, len(in))
+	for _, f := range in {
 		f.URL = Clean(f.URL)
 		f.Description = Clean(f.Description)
 		f.Evidence = Clean(f.Evidence)
-		out[i] = f
+		if seen[f] {
+			continue
+		}
+		seen[f] = true
+		out = append(out, f)
 	}
 	return out
 }

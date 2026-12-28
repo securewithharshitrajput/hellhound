@@ -14,6 +14,7 @@ import (
 	"github.com/securewithharshitrajput/hellhound/internal/render"
 	"github.com/securewithharshitrajput/hellhound/internal/scope"
 	"github.com/securewithharshitrajput/hellhound/internal/style"
+	"github.com/securewithharshitrajput/hellhound/internal/tech"
 	"github.com/securewithharshitrajput/hellhound/internal/wordlist"
 )
 
@@ -40,6 +41,8 @@ type options struct {
 	jsonl, silent, showKnown                  bool
 	explainCal, noInteractive                 bool
 	authFile, authName                        string
+	techRulesPath                             string
+	techRules                                 *tech.Rules   // the built-in pack, plus -tech-rules
 	profile                                   *auth.Profile // -auth-profile, loaded
 	wordlistMode                              string
 	headers                                   headerFlag
@@ -132,6 +135,7 @@ func parseCLI(argv []string) (o *options, code int, exit bool) {
 		jsonlOut       = flag.Bool("jsonl", false, "print results to stdout as JSON lines — one object per finding, crawled URL, form, security finding and API route — for piping into other tools")
 		silent         = flag.Bool("silent", false, "print only result URLs to stdout, one per line (with -jsonl: only JSON lines); no banner, log or summary — for pipelines")
 		showKnown      = flag.Bool("show-known", false, "also list pages the site already publishes (sitemap, crawled links, homepage assets); by default only discoveries are listed")
+		techRules      = flag.String("tech-rules", "", "extra technology rules in Wappalyzer format: a .json file, or a directory of them (with categories.json) — added to the built-in fingerprint pack")
 		authFile       = flag.String("auth-profile", "", "file of named credential profiles (cookies, bearer token, basic auth, headers; see README) used by every phase — crawl, fuzzing and the -render browser — with session-expiry detection")
 		authName       = flag.String("auth-name", "", "profile to use from -auth-profile (default: the only one, or [default])")
 		explainCal     = flag.Bool("explain-cal", false, "explain calibration: why each finding was reported (stage, not-found baseline, page-shape distance vs the limit, word ratio or JSON key diff) and a summary of every group of responses filtered out; adds a \"calibration\" object to JSON findings")
@@ -167,7 +171,7 @@ func parseCLI(argv []string) (o *options, code int, exit bool) {
 		passive: *passive, passiveSources: *passiveSources, passiveMax: *passiveMax,
 		replayProxy: *replayProxy, session: *session, subdomains: *subdomains,
 		targetList: *targetList, jsonl: *jsonlOut, silent: *silent, showKnown: *showKnown,
-		explainCal: *explainCal, noInteractive: *noInteractive, authFile: *authFile, authName: *authName,
+		explainCal: *explainCal, noInteractive: *noInteractive, authFile: *authFile, authName: *authName, techRulesPath: *techRules,
 		wordlistMode: *wordlistMode, headers: headers, args: args,
 		matchCodes: *matchCodes, filterCodes: *filterCodes, filterSizes: *filterSizes,
 		filterWords: *filterWords, filterLines: *filterLines,
@@ -333,6 +337,14 @@ func (o *options) checkInputs(wordlists wordlistFlag) error {
 	}
 	if err == nil {
 		o.exts, err = parseExts(o.extStr)
+	}
+	if err == nil {
+		o.techRules = tech.Default()
+		if o.techRulesPath != "" {
+			if err = o.techRules.Load(o.techRulesPath); err != nil {
+				err = fmt.Errorf("-tech-rules: %w", err)
+			}
+		}
 	}
 	if err == nil && o.authFile != "" {
 		o.profile, err = auth.Load(o.authFile, o.authName, func(w string) { ui.Line("hellhound: warning: %s", w) })

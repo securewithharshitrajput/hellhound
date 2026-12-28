@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/securewithharshitrajput/hellhound/internal/banner"
 	"github.com/securewithharshitrajput/hellhound/internal/discover"
 	"github.com/securewithharshitrajput/hellhound/internal/engine"
 	"github.com/securewithharshitrajput/hellhound/internal/report"
@@ -83,6 +84,7 @@ func runKeywordMode(ctx context.Context, eng *engine.Engine, t discover.Template
 	replay(results)
 	writeOutput("JSON", jsonOut, rep, report.WriteJSON)
 	writeOutput("CSV", csvOut, rep, report.WriteCSV)
+	report.SARIFVersion = banner.Version
 	writeOutput("SARIF", sarifOut, rep, report.WriteSARIF)
 	if ctx.Err() != nil {
 		return 130

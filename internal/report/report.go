@@ -13,6 +13,7 @@ import (
 
 	"github.com/securewithharshitrajput/hellhound/internal/analyze"
 	"github.com/securewithharshitrajput/hellhound/internal/discover"
+	"github.com/securewithharshitrajput/hellhound/internal/tech"
 )
 
 // JSONFinding is the wire format for one discovery result.
@@ -24,6 +25,11 @@ type JSONFinding struct {
 	Lines  int    `json:"lines"`
 	Depth  int    `json:"depth"`
 	Reason string `json:"reason"`
+	// Stage is the calibration check that decided the finding, and
+	// Confidence how sure that makes it (high, medium, low) that the path
+	// is a real resource and not a variant of the not-found answer.
+	Stage      analyze.Stage `json:"stage,omitempty"`
+	Confidence string        `json:"confidence,omitempty"`
 	// Calibration is set with -explain-cal.
 	Calibration *JSONCalibration `json:"calibration,omitempty"`
 }
@@ -58,6 +64,11 @@ type JSONReport struct {
 	APICalls []discover.BrowserRequest `json:"api_calls,omitempty"`
 	// SourceMaps are the exposed source maps the crawl read.
 	SourceMaps []discover.SourceMap `json:"source_maps,omitempty"`
+	// Technologies are the stacks the target runs, with confidence and
+	// evidence.
+	Technologies []tech.Detection `json:"technologies,omitempty"`
+	// Summary is filled in when the report is written.
+	Summary *JSONSummary `json:"summary,omitempty"`
 }
 
 // AddCrawlStats records what the browser and the bundle miner found.
@@ -109,7 +120,70 @@ func toJSONFinding(r discover.Result) JSONFinding {
 		URL: Clean(r.URL), Status: r.Status, Length: r.Length,
 		Words: r.Words, Lines: r.Lines, Depth: r.Depth,
 		Reason: Clean(r.Verdict.Reason),
+		Stage:  r.Verdict.Stage, Confidence: Confidence(r.Verdict),
 	}
+}
+
+// Confidence rates a finding from its verdict: high when the answer
+// matches no not-found shape at all (or a directory listing names it),
+// medium for a redirect no not-found probe produced or a cluster the
+// operator promoted, low when the directory had no calibration baseline.
+func Confidence(v analyze.Verdict) string {
+	switch {
+	case v.Override == "promoted":
+		return "medium"
+	case v.Stage == analyze.StageNoBaselineMatch, v.Stage == analyze.StageListedInIndex:
+		return "high"
+	case v.Stage == analyze.StageNewRedirect:
+		return "medium"
+	case v.Stage == analyze.StageUncalibrated:
+		return "low"
+	case v.Stage == "":
+		return ""
+	}
+	return "medium"
+}
+
+// JSONSummary counts what the report holds.
+type JSONSummary struct {
+	Findings            int            `json:"findings"`
+	Clusters            int            `json:"clusters"`
+	ByConfidence        map[string]int `json:"by_confidence,omitempty"`
+	SecurityFindings    int            `json:"security_findings"`
+	BySeverity          map[string]int `json:"by_severity,omitempty"`
+	Technologies        int            `json:"technologies"`
+	SuppressedClusters  int            `json:"suppressed_clusters,omitempty"`
+	SuppressedResponses int            `json:"suppressed_responses,omitempty"`
+}
+
+// Summarize counts the report's contents.
+func Summarize(r JSONReport) JSONSummary {
+	s := JSONSummary{Findings: r.Total, Clusters: len(r.Clusters), SecurityFindings: len(r.SecurityFindings), Technologies: len(r.Technologies)}
+	for _, c := range r.Clusters {
+		members := c.Members
+		if len(members) == 0 {
+			members = []JSONFinding{c.Representative}
+		}
+		for _, m := range members {
+			if m.Confidence != "" {
+				if s.ByConfidence == nil {
+					s.ByConfidence = map[string]int{}
+				}
+				s.ByConfidence[m.Confidence]++
+			}
+		}
+	}
+	for _, f := range r.SecurityFindings {
+		if s.BySeverity == nil {
+			s.BySeverity = map[string]int{}
+		}
+		s.BySeverity[f.Severity]++
+	}
+	for _, c := range r.Suppressed {
+		s.SuppressedClusters++
+		s.SuppressedResponses += c.Count
+	}
+	return s
 }
 
 // Build converts raw discovery results into a clustered report, grouping
@@ -169,6 +243,8 @@ func Build(target string, results []discover.Result) JSONReport {
 // WriteJSON writes the report as indented JSON.
 func WriteJSON(w io.Writer, r JSONReport) error {
 	r.SecurityFindings = CleanFindings(r.SecurityFindings)
+	s := Summarize(r)
+	r.Summary = &s
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(r)
