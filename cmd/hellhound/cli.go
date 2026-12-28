@@ -56,6 +56,7 @@ type options struct {
 	frRe, mrRe          *regexp.Regexp
 	ftRule, mtRule      *discover.TimeRule
 	delayMin, delayMax  time.Duration
+	exts                []string // "" plus each -ext entry
 	scope               *scope.Scope
 	state               *scanState
 	renderer            discover.Renderer
@@ -319,6 +320,9 @@ func (o *options) checkInputs(wordlists wordlistFlag) error {
 	} else if err == nil && !o.kwMode && o.wordlistMode != "" {
 		err = fmt.Errorf("-mode is only for FUZZ mode (put FUZZ in -u, -H or -d where the words go)")
 	}
+	if err == nil {
+		o.exts, err = parseExts(o.extStr)
+	}
 	if err == nil && o.vhostFile != "" {
 		_, err = readListFile("-vhosts", o.vhostFile)
 	}
@@ -393,4 +397,24 @@ func (o *options) checkFilters(err error) error {
 		err = fmt.Errorf("-crawl-similar must be 0 (unlimited) or more (got %d)", o.crawlSimilar)
 	}
 	return err
+}
+
+// parseExts turns -ext into the extension list ("" first, so every word is
+// also tried bare), rejecting an entry that cannot be a file extension.
+func parseExts(extStr string) ([]string, error) {
+	exts := []string{""}
+	if extStr == "" {
+		return exts, nil
+	}
+	for _, e := range strings.Split(extStr, ",") {
+		e = strings.TrimSpace(e)
+		if e == "" {
+			continue
+		}
+		if !validExt(e) {
+			return nil, fmt.Errorf("invalid -ext entry %q: an extension starts with '.' or '~' and contains only letters, digits, '.', '_', '-' and '~' (e.g. .bak,.old,~)", e)
+		}
+		exts = append(exts, e)
+	}
+	return exts, nil
 }

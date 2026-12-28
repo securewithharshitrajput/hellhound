@@ -82,3 +82,13 @@ func TestParseDelay(t *testing.T) {
 		}
 	}
 }
+
+func TestParseExts(t *testing.T) {
+	got, err := parseExts(".bak, .old,,~")
+	if err != nil || strings.Join(got, "|") != "|.bak|.old|~" {
+		t.Errorf("parseExts = %q, %v", got, err)
+	}
+	if _, err := parseExts(".bak,bad"); err == nil || !strings.Contains(err.Error(), `invalid -ext entry "bad"`) {
+		t.Errorf("bad entry: %v", err)
+	}
+}

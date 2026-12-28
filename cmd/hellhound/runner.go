@@ -124,8 +124,7 @@ func (r *Runner) Close() {
 }
 
 // Run executes every phase in order and returns the process exit code:
-// 0 done, 1 target unreachable or scan error, 2 invalid -ext, 130
-// interrupted.
+// 0 done, 1 target unreachable or scan error, 130 interrupted.
 func (r *Runner) Run(ctx context.Context) int {
 	r.ctx = ctx
 	// -max-time bounds the discovery phases only. Security checks and
@@ -149,9 +148,7 @@ func (r *Runner) Run(ctx context.Context) int {
 	r.DetectTech()
 	r.Passive()
 	r.Crawl()
-	if code, ok := r.Extensions(); !ok {
-		return code
-	}
+	r.Extensions()
 	r.RootSensitive()
 	if code, ok := r.Discover(); !ok {
 		return code
@@ -330,27 +327,13 @@ func (r *Runner) Crawl() {
 	}
 }
 
-// Extensions parses -ext (or takes the saved scan's when resuming).
-func (r *Runner) Extensions() (int, bool) {
-	o := r.o
-	r.exts = []string{""}
-	if o.extStr != "" {
-		for _, e := range strings.Split(o.extStr, ",") {
-			e = strings.TrimSpace(e)
-			if e == "" {
-				continue
-			}
-			if !validExt(e) {
-				ui.Printf("hellhound: invalid -ext entry %q: an extension starts with '.' or '~' and contains only letters, digits, '.', '_', '-' and '~' (e.g. .bak,.old,~)\n", e)
-				return 2, false
-			}
-			r.exts = append(r.exts, e)
-		}
+// Extensions sets the extensions to try: -ext as checked by parseCLI, or
+// the saved scan's when resuming.
+func (r *Runner) Extensions() {
+	r.exts = r.o.exts
+	if r.o.state != nil {
+		r.exts = r.o.state.Extensions
 	}
-	if o.state != nil {
-		r.exts = o.state.Extensions
-	}
-	return 0, true
 }
 
 // RootSensitive runs the root sensitive-file probes before fuzzing: they
