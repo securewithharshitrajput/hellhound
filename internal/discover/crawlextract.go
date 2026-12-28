@@ -54,7 +54,7 @@ func jsEndpoints(src []byte) []string {
 		if i := strings.IndexAny(p, "?#"); i >= 0 {
 			p = p[:i]
 		}
-		if IsStaticAsset(p) || strings.HasSuffix(strings.ToLower(p), ".map") {
+		if IsStaticAsset(p) {
 			continue
 		}
 		out = append(out, s)

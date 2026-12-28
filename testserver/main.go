@@ -6,6 +6,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"log"
 	"math/rand"
@@ -13,6 +14,8 @@ import (
 	"regexp"
 	"strconv"
 	"time"
+
+	"github.com/securewithharshitrajput/hellhound/testsites"
 )
 
 // blogPostRe requires an exact "/blog/post-N" match — no trailing
@@ -60,6 +63,16 @@ const graphqlSchema = `{"data":{"__schema":{"queryType":{"name":"Query"},"mutati
 ]}}}`
 
 func main() {
+	site := flag.String("site", "", "serve a benchmark site instead of the default fixture: spa-deep (port 8907) or auth-app (port 8908)")
+	addrFlag := flag.String("addr", "", "listen address (default: the site's own 127.0.0.1 port)")
+	expire := flag.Int("expire-after", 0, "auth-app: end the starting session after this many requests (0 = never)")
+	tokenUses := flag.Int("token-uses", 1500, "auth-app: requests a session token serves unless the server renewed it")
+	renew := flag.Int("renew-every", 200, "auth-app: renew the session cookie after this many uses")
+	flag.Parse()
+	if *site != "" {
+		serveSite(*site, *addrFlag, *expire, *tokenUses, *renew)
+		return
+	}
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/graphql", func(w http.ResponseWriter, r *http.Request) {
@@ -100,6 +113,34 @@ func main() {
 	})
 
 	addr := "127.0.0.1:8899"
+	if *addrFlag != "" {
+		addr = *addrFlag
+	}
 	log.Printf("testserver listening on %s", addr)
 	log.Fatal(http.ListenAndServe(addr, mux))
+}
+
+func serveSite(name, addr string, expire, tokenUses, renew int) {
+	var h http.Handler
+	port := 0
+	switch name {
+	case "spa-deep":
+		_, h = testsites.NewSpaDeep()
+		port = 8907
+	case "auth-app":
+		app := testsites.NewAuthApp(tokenUses, renew, expire)
+		h = app
+		port = 8908
+		log.Printf("auth-app: starting session cookie sid=%s (or Authorization: Bearer %s); GET /__reissue mints a new one", testsites.AuthStartCookie, testsites.AuthStartBearer)
+		if expire > 0 {
+			log.Printf("auth-app: the starting session ends after %d requests", expire)
+		}
+	default:
+		log.Fatalf("unknown site %q (spa-deep, auth-app)", name)
+	}
+	if addr == "" {
+		addr = fmt.Sprintf("127.0.0.1:%d", port)
+	}
+	log.Printf("testserver: %s listening on %s", name, addr)
+	log.Fatal(http.ListenAndServe(addr, h))
 }

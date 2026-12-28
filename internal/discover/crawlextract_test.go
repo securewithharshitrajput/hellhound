@@ -19,7 +19,8 @@ func TestJSEndpoints(t *testing.T) {
 		"w='/api/Users/:id'; a='/img/logo.png'; b='/static/app.js.map'; c='application/json'; d='/'; e=\"/o\"; f='https://x.example.org/v1/items'")
 	got := jsEndpoints(src)
 	sort.Strings(got)
-	want := []string{"./local/data", "/api/Users", "/rest/user/login?next=1", "https://x.example.org/v1/items"}
+	// Source maps are kept: the crawl reads them (see jsmine.go).
+	want := []string{"./local/data", "/api/Users", "/rest/user/login?next=1", "/static/app.js.map", "https://x.example.org/v1/items"}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("jsEndpoints = %v, want %v", got, want)
 	}

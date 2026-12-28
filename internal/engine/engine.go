@@ -121,7 +121,10 @@ type Response struct {
 	// reason) — callers that parse structured content should check this
 	// before assuming "parse failed" means "not actually a spec".
 	Truncated bool
-	Err       error
+	// CredGen is the credentials generation the request was sent with
+	// (see SetHeaders): 0 until credentials are first renewed.
+	CredGen uint64
+	Err     error
 }
 
 // Config tunes engine behavior.
@@ -203,7 +206,11 @@ func DefaultConfig() Config {
 
 // Engine runs requests. It is safe to reuse across phases.
 type Engine struct {
-	cfg       Config
+	cfg Config
+	// headers replaces cfg.DefaultHeaders once SetHeaders is called (a
+	// renewed session token, mid-scan).
+	headers   atomic.Pointer[map[string]string]
+	credGen   atomic.Uint64
 	client    *http.Client
 	transport *http.Transport
 	// pause gates all workers during backoff. When closed, work proceeds.
@@ -420,6 +427,45 @@ func (e *Engine) waitIfPaused(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// Concurrency is the number of requests in flight at most.
+func (e *Engine) Concurrency() int { return e.cfg.Concurrency }
+
+// SetHeaders replaces the headers merged into every request from now on
+// (the DefaultHeaders of the Config): for credentials renewed mid-scan.
+func (e *Engine) SetHeaders(h map[string]string) {
+	c := make(map[string]string, len(h))
+	for k, v := range h {
+		c[k] = v
+	}
+	e.headers.Store(&c)
+	e.credGen.Add(1) // after the store: see once
+}
+
+// CredGen is the current credentials generation: it goes up with every
+// SetHeaders and SetCookies, and each Response carries the one it was sent
+// with.
+func (e *Engine) CredGen() uint64 { return e.credGen.Load() }
+
+// Headers returns the headers currently merged into every request.
+func (e *Engine) Headers() map[string]string {
+	if h := e.headers.Load(); h != nil {
+		return *h
+	}
+	return e.cfg.DefaultHeaders
+}
+
+// SetCookies puts cookies for u into the session cookie jar (-session),
+// where the target's own Set-Cookie answers keep them up to date. It
+// reports false when the engine has no jar.
+func (e *Engine) SetCookies(u *url.URL, cookies []*http.Cookie) bool {
+	if e.client.Jar == nil {
+		return false
+	}
+	e.client.Jar.SetCookies(u, cookies)
+	e.credGen.Add(1)
+	return true
 }
 
 // waitManual blocks while the operator has paused the engine; false if ctx
@@ -786,13 +832,6 @@ func (e *Engine) once(ctx context.Context, r Request) Response {
 	if r.HostOverride != "" {
 		httpReq.Host = r.HostOverride
 	}
-	httpReq.Header.Set("User-Agent", e.cfg.UserAgent)
-	for k, v := range e.cfg.DefaultHeaders { // lowest precedence
-		httpReq.Header.Set(k, v)
-	}
-	for k, v := range r.Header { // per-request overrides defaults
-		httpReq.Header.Set(k, v)
-	}
 	// Rate gate goes here — immediately before the actual network call, and
 	// inside once() rather than do() — so a post-backoff retry also counts
 	// against the ceiling, and a request held by the limiter isn't counted
@@ -808,6 +847,22 @@ func (e *Engine) once(ctx context.Context, r Request) Response {
 	// after every worker's queued one has gone out.
 	if !e.waitManual(ctx) {
 		return Response{Req: r, Err: ctx.Err()}
+	}
+	// Headers are set only now, after the waits: a request held by a pause
+	// while the credentials were renewed goes out with the new ones. The
+	// generation is read first, so a response is never credited with
+	// credentials newer than those it was sent with.
+	gen := e.credGen.Load()
+	httpReq.Header.Set("User-Agent", e.cfg.UserAgent)
+	defaults := e.cfg.DefaultHeaders
+	if h := e.headers.Load(); h != nil {
+		defaults = *h
+	}
+	for k, v := range defaults { // lowest precedence
+		httpReq.Header.Set(k, v)
+	}
+	for k, v := range r.Header { // per-request overrides defaults
+		httpReq.Header.Set(k, v)
 	}
 	start := time.Now()
 	hr, err := e.client.Do(httpReq)
@@ -857,6 +912,7 @@ func (e *Engine) once(ctx context.Context, r Request) Response {
 		Lines:     countLines(body),
 		Duration:  time.Since(start),
 		Truncated: truncated,
+		CredGen:   gen,
 	}
 	if loc := hr.Header.Get("Location"); loc != "" {
 		resp.RedirectTo = loc

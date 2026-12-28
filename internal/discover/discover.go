@@ -66,6 +66,10 @@ type Options struct {
 	// without it that detection is off.
 	Home *HomeSnapshot
 
+	// Session, if set, watches an authenticated scan for its session
+	// expiring (see sessionguard.go).
+	Session *SessionGuard
+
 	// TrackSuppressed keeps a cluster summary of every response judged
 	// uninteresting (Clusters, Promote): for -explain-cal and the
 	// interactive cluster inspector.
@@ -190,6 +194,7 @@ type Discoverer struct {
 
 	suppressed suppressedRegistry
 	count      counters
+	sg         guardState
 
 	// partialFn saves a checkpoint with the given in-directory progress;
 	// set by Run for the directory being scanned.
@@ -261,9 +266,9 @@ func (d *Discoverer) Run(ctx context.Context, baseDir string) ([]Result, error) 
 		d.partialFn = func(p PartialDir) { d.checkpoint(queue, depthOf, all, dirsDone, &p) }
 		results, err := d.scanDir(ctx, dir, depth)
 		d.partialFn = nil
-		if ctx.Err() != nil {
-			// Interrupted part-way through this directory: show what it
-			// found, but leave it queued; with CheckpointEvery its progress
+		if ctx.Err() != nil || d.sg.stopped {
+			// Interrupted (or the session expired) part-way through this
+			// directory: show what it found, but leave it queued; with CheckpointEvery its progress
 			// was saved, so a resumed scan continues inside it.
 			all = append(all, results...)
 			break
@@ -483,6 +488,9 @@ func (d *Discoverer) scanDir(ctx context.Context, dir string, depth int) ([]Resu
 			prog.pass = 0
 			d.fuzz(ctx, sample, &prog, skip)
 			skip = 0
+			if d.sg.stopped {
+				return prog.results, nil
+			}
 			if len(prog.results) == 0 {
 				d.pagesSampled++
 				return nil, nil
@@ -492,6 +500,11 @@ func (d *Discoverer) scanDir(ctx context.Context, dir string, depth int) ([]Resu
 	}
 	prog.pass = 1
 	d.fuzz(ctx, words, &prog, skip)
+	if d.sg.stopped {
+		// The session expired: keep what was found before, and send nothing
+		// more (the checks below would run unauthenticated).
+		return prog.results, nil
+	}
 	results, total, rateLimited, expectedN := prog.results, prog.total, prog.rateLimited, prog.expectedN
 
 	if rateLimited > 0 {
@@ -544,6 +557,10 @@ func (d *Discoverer) fuzz(ctx context.Context, words []string, prog *dirProgress
 		skip = len(candidates)
 	}
 
+	// fctx also ends when the session guard stops the scan.
+	parent := ctx
+	ctx, stopFuzz := context.WithCancel(ctx)
+	defer stopFuzz()
 	reqs := make(chan engine.Request, len(candidates)-skip)
 	go func() {
 		defer close(reqs)
@@ -583,7 +600,8 @@ func (d *Discoverer) fuzz(ctx context.Context, words []string, prog *dirProgress
 		prog.expectedN += countExpected(expectedCand, total)
 	}()
 
-	for resp := range d.eng.Run(ctx, reqs) {
+	// process counts one answered candidate and keeps it if interesting.
+	process := func(resp engine.Response, v analyze.Verdict, forced bool) {
 		meta, _ := resp.Req.Meta.(candMeta)
 		if resp.Err == nil || ctx.Err() == nil {
 			// A request cancelled by an interrupt was not answered: it does
@@ -593,16 +611,11 @@ func (d *Discoverer) fuzz(ctx context.Context, words []string, prog *dirProgress
 				mark++
 			}
 		}
-		if d.opts.CheckpointEvery > 0 && time.Since(lastSave) >= d.opts.CheckpointEvery {
-			lastSave = time.Now()
-			save()
-		}
 		total++
 		if resp.Err == nil && resp.Status == 429 {
 			rateLimited++
 		}
 		path := meta.path
-		v, forced := d.judge(dir, path, resp)
 		d.count.responses.Add(1)
 		if !v.Interesting && resp.Err == nil && d.opts.TrackSuppressed {
 			if d.suppressed.record(dir, path, depth, resp, v) {
@@ -624,7 +637,7 @@ func (d *Discoverer) fuzz(ctx context.Context, words []string, prog *dirProgress
 			d.opts.OnProgress(dir, skip+total, len(candidates), hits)
 		}
 		if !v.Interesting {
-			continue
+			return
 		}
 		if !forced && isGenericReason(v.Reason) {
 			v.Reason = describeHit(path, resp.Status, resp.Header.Get("Content-Type"), resp.Length, resp.RedirectTo)
@@ -646,6 +659,113 @@ func (d *Discoverer) fuzz(ctx context.Context, words []string, prog *dirProgress
 			forced:      forced,
 			expected:    expectedCand[path],
 		})
+	}
+
+	var held []heldResp
+	// calm counts normal answers since the last suspect. Requests finish
+	// out of order, so answers sent before an expiry keep arriving after
+	// it: held responses are released only once more normal answers came
+	// back than requests can be in flight.
+	calm := 0
+	window := d.eng.Concurrency() + 2
+	if d.sg.threshold == 0 {
+		d.sg.threshold = sessionStreak
+	}
+	// release settles held answers once the session proved fine. They are
+	// asked again first (up to a bound): a session that blipped — a token
+	// rotating under load — now answers normally, while a part of the site
+	// that really needs another login answers the same way again.
+	release := func() {
+		h := held
+		held = nil
+		if len(h) > maxReask {
+			for _, x := range h {
+				process(x.resp, x.v, x.forced)
+			}
+			return
+		}
+		again := make([]engine.Request, len(h))
+		for i, x := range h {
+			again[i] = x.resp.Req
+		}
+		for _, r := range d.eng.DoAll(ctx, again) {
+			meta, _ := r.Req.Meta.(candMeta)
+			v, forced := d.judge(dir, meta.path, r)
+			process(r, v, forced)
+		}
+	}
+	g := d.opts.Session
+	suspect := func(r engine.Response, v analyze.Verdict, forced bool) bool {
+		return g != nil && r.Err == nil && !forced && v.Interesting && LooksUnauthenticated(r, g.LoginPaths)
+	}
+	// handleExpiry runs once a streak of suspects is long enough (or a
+	// directory ends with some held). It returns false when the scan stops.
+	handleExpiry := func() bool {
+		switch d.confirmExpiry(ctx, dir, held) {
+		case expiryFalseAlarm:
+			d.sg.threshold *= 4 // the session is fine: be slower to suspect this site again
+			release()
+		case expiryRenewed:
+			again := make([]engine.Request, len(held))
+			for i, h := range held {
+				again[i] = h.resp.Req
+			}
+			held = nil
+			d.sg.renewedGen = d.eng.CredGen()
+			for _, r := range d.eng.DoAll(ctx, again) {
+				meta, _ := r.Req.Meta.(candMeta)
+				v, forced := d.judge(dir, meta.path, r)
+				if suspect(r, v, forced) {
+					held = append(held, heldResp{r, v, forced})
+				} else {
+					process(r, v, forced)
+				}
+			}
+		case expiryStop:
+			// Held candidates stay unanswered (the done mark stops at the
+			// first), so a resumed scan tests them again.
+			d.sg.stopped = true
+			held = nil
+			stopFuzz()
+			return false
+		}
+		return true
+	}
+
+	for resp := range d.eng.Run(ctx, reqs) {
+		if d.opts.CheckpointEvery > 0 && time.Since(lastSave) >= d.opts.CheckpointEvery {
+			lastSave = time.Now()
+			save()
+		}
+		if d.sg.stopped {
+			continue // answers after the session ended are not evidence
+		}
+		meta, _ := resp.Req.Meta.(candMeta)
+		v, forced := d.judge(dir, meta.path, resp)
+		if g != nil && suspect(resp, v, forced) {
+			if resp.CredGen < d.sg.renewedGen { // sent with the expired credentials: send it again
+				resp = d.eng.Do(ctx, resp.Req)
+				if v, forced = d.judge(dir, meta.path, resp); !suspect(resp, v, forced) {
+					process(resp, v, forced)
+					continue
+				}
+			}
+			held = append(held, heldResp{resp, v, forced})
+			calm = 0
+			if len(held) >= d.sg.threshold {
+				handleExpiry()
+			}
+			continue
+		}
+		if len(held) > 0 {
+			if calm++; calm > window {
+				release() // the site went on answering normally: those were its real answers
+			}
+		}
+		process(resp, v, forced)
+	}
+	if len(held) > 0 && !d.sg.stopped && parent.Err() == nil {
+		handleExpiry() // the directory ended mid-streak: settle it now
 	}
 	if ctx.Err() != nil && d.opts.CheckpointEvery > 0 {
 		save() // interrupted: keep exactly how far this directory got

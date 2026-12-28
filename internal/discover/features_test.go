@@ -289,7 +289,7 @@ func TestCrawlWithRendererFollowsRenderedLinks(t *testing.T) {
 	defer srv.Close()
 
 	var rendered sync.Map
-	fake := func(ctx context.Context, u string) ([]byte, error) {
+	dom := func(ctx context.Context, u string) ([]byte, error) {
 		rendered.Store(strings.TrimPrefix(u, srv.URL), true)
 		switch strings.TrimPrefix(u, srv.URL) {
 		case "", "/":
@@ -300,6 +300,10 @@ func TestCrawlWithRendererFollowsRenderedLinks(t *testing.T) {
 			return nil, fmt.Errorf("browser crashed")
 		}
 		return []byte("<html></html>"), nil
+	}
+	fake := func(ctx context.Context, u string) (Rendered, error) {
+		d, err := dom(ctx, u)
+		return Rendered{DOM: d}, err
 	}
 	var renderErrs atomic.Int64
 	results := CrawlWith(context.Background(), testEngine(), srv.URL, 3, 50, fake, func(string, error) { renderErrs.Add(1) })

@@ -9,6 +9,7 @@ package discover
 import (
 	"context"
 	"fmt"
+	"github.com/securewithharshitrajput/hellhound/internal/auth"
 	"hash/fnv"
 	"html"
 	"net"
@@ -80,8 +81,32 @@ func Crawl(ctx context.Context, eng *engine.Engine, target string, maxDepth, max
 	return CrawlWith(ctx, eng, target, maxDepth, maxPages, nil)
 }
 
-// Renderer returns the DOM of a page after its scripts have run.
-type Renderer func(ctx context.Context, pageURL string) ([]byte, error)
+// Rendered is what a browser saw on one page: the DOM its scripts built,
+// the links in it after client-side routes were visited, and the requests
+// the page made in the background.
+type Rendered struct {
+	DOM      []byte
+	Links    []string
+	Requests []BrowserRequest
+	Routes   []string // client-side routes visited
+}
+
+// BrowserRequest is one background request a rendered page made.
+type BrowserRequest struct {
+	URL     string `json:"url"`
+	Method  string `json:"method"`
+	Type    string `json:"type"`              // XHR, Fetch, WebSocket, EventSource, Script, ...
+	Status  int    `json:"status,omitempty"`  // 0: no answer (blocked, failed, or a WebSocket)
+	Blocked bool   `json:"blocked,omitempty"` // a write the browser was not allowed to send
+	GraphQL string `json:"graphql,omitempty"` // query, mutation or subscription
+	Route   string `json:"route,omitempty"`   // the page or route that made it
+}
+
+// Renderer renders a page in a browser.
+type Renderer func(ctx context.Context, pageURL string) (Rendered, error)
+
+// apiTypes are the browser request types that are API calls.
+var apiTypes = map[string]bool{"XHR": true, "Fetch": true, "WebSocket": true, "EventSource": true}
 
 // maxRenderParallel bounds how many browser instances run at once; each
 // is a full browser process.
@@ -124,6 +149,9 @@ type CrawlConfig struct {
 	// example.com), like katana's root-domain scope. Off: the start host
 	// only.
 	Subdomains bool
+	// AvoidLogout leaves links that would end the session (/logout,
+	// /signout...) alone: for authenticated crawls.
+	AvoidLogout bool
 }
 
 // CrawlStats reports what the crawl deliberately left out.
@@ -142,6 +170,16 @@ type CrawlStats struct {
 	// "#/administration", so no request can find them; they are reported,
 	// not requested.
 	Routes []string
+	// APICalls are the background requests (XHR, fetch, WebSocket,
+	// EventSource, GraphQL) rendered pages made, including writes the
+	// browser was not allowed to send (Blocked).
+	APICalls []BrowserRequest
+	// SourceMaps are the exposed source maps read.
+	SourceMaps []SourceMap
+	// Chunks counts the lazy-loaded JavaScript chunks found in bundles.
+	Chunks int
+	// LogoutSkipped counts links not followed because they would log out.
+	LogoutSkipped int
 }
 
 // CrawlOpts is the full-featured crawl; Crawl and CrawlWith wrap it.
@@ -169,6 +207,7 @@ func CrawlOpts(ctx context.Context, eng *engine.Engine, target string, cfg Crawl
 	seenForms := map[string]bool{}
 	seenAssetBody := map[string]bool{}
 	seenRoute := map[string]bool{}
+	seenAPI := map[string]bool{}
 	var results []CrawlResult
 
 	start := *base
@@ -195,13 +234,15 @@ func CrawlOpts(ctx context.Context, eng *engine.Engine, target string, cfg Crawl
 			reqs[i] = engine.Request{Method: "GET", URL: it.u.String()}
 			if p := strings.ToLower(it.u.Path); strings.HasSuffix(p, ".js") || strings.HasSuffix(p, ".mjs") {
 				reqs[i].MaxBody = maxScriptBody
+			} else if strings.HasSuffix(p, ".map") {
+				reqs[i].MaxBody = maxSourceMapBody
 			}
 		}
 		resps := eng.DoAll(ctx, reqs)
 
 		// Render the pages worth parsing (2xx HTML, not at the depth limit),
 		// a few at a time.
-		rendered := make([][]byte, len(resps))
+		rendered := make([]Rendered, len(resps))
 		if render != nil {
 			sem := make(chan struct{}, maxRenderParallel)
 			var wg sync.WaitGroup
@@ -214,14 +255,14 @@ func CrawlOpts(ctx context.Context, eng *engine.Engine, target string, cfg Crawl
 				go func(i int, pageURL string) {
 					defer wg.Done()
 					defer func() { <-sem }()
-					dom, err := render(ctx, pageURL)
+					r, err := render(ctx, pageURL)
 					if err != nil {
 						if cfg.OnRenderError != nil && ctx.Err() == nil {
 							cfg.OnRenderError(pageURL, err)
 						}
 						return
 					}
-					rendered[i] = dom
+					rendered[i] = r
 				}(i, frontier[i].u.String())
 			}
 			wg.Wait()
@@ -249,6 +290,13 @@ func CrawlOpts(ctx context.Context, eng *engine.Engine, target string, cfg Crawl
 			// wasted requests scraping the same JS for endpoints over and
 			// over. A byte-identical body under a static-asset extension is
 			// reported and processed only the first time it is seen.
+			// A ".map" URL is a source map only if it parses as one: a
+			// guessed "/app.js.map" on a site whose catch-all page answers
+			// every path is not a discovery.
+			isMap := strings.HasSuffix(strings.ToLower(it.u.Path), ".map")
+			if isMap && (resp.Status < 200 || resp.Status >= 300 || !isSourceMap(resp.Body)) {
+				continue
+			}
 			if IsStaticAsset(it.u.Path) && len(resp.Body) > 0 {
 				key := fmt.Sprintf("%d:%x", len(resp.Body), fnv64a(resp.Body))
 				if seenAssetBody[key] {
@@ -275,6 +323,10 @@ func CrawlOpts(ctx context.Context, eng *engine.Engine, target string, cfg Crawl
 			// Refresh, Content-Location) contribute the rest. Error pages and
 			// binary bodies contribute nothing.
 			var raws []string
+			// assetRaws are scripts and source maps: followed at the same
+			// depth, since a chain of lazy chunks is one page's code, not a
+			// path deeper into the site.
+			var assetRaws []string
 			switch {
 			case resp.Status >= 300 && resp.Status < 400:
 				if resp.RedirectTo != "" {
@@ -293,7 +345,8 @@ func CrawlOpts(ctx context.Context, eng *engine.Engine, target string, cfg Crawl
 					}
 					var links []string
 					links = append(links, extractLinks(resp.Body)...)
-					links = append(links, extractLinks(rendered[i])...)
+					links = append(links, extractLinks(rendered[i].DOM)...)
+					links = append(links, rendered[i].Links...)
 					links = append(links, srcsetLinks(resp.Body)...)
 					links = append(links, metaRefreshLinks(resp.Body)...)
 					for _, raw := range links {
@@ -302,7 +355,29 @@ func CrawlOpts(ctx context.Context, eng *engine.Engine, target string, cfg Crawl
 						}
 					}
 					raws = append(raws, inlineScriptEndpoints(resp.Body)...)
-					for _, src := range [][]byte{resp.Body, rendered[i]} {
+					assetRaws = append(assetRaws, nextManifestURLs(resp.Body)...)
+					for _, br := range rendered[i].Requests {
+						bu, err := url.Parse(br.URL)
+						if err != nil || !hostOK(bu.Host) {
+							continue
+						}
+						if apiTypes[br.Type] || br.GraphQL != "" || br.Blocked {
+							if k := br.Method + " " + br.URL; !seenAPI[k] {
+								seenAPI[k] = true
+								stats.APICalls = append(stats.APICalls, br)
+							}
+						}
+						switch {
+						case br.Blocked || br.Type == "WebSocket" || br.Method != "GET":
+							// Not requested again: a write stays unsent, and a
+							// WebSocket is not a page.
+						case br.Type == "Script":
+							assetRaws = append(assetRaws, br.URL)
+						default:
+							raws = append(raws, br.URL)
+						}
+					}
+					for _, src := range [][]byte{resp.Body, rendered[i].DOM} {
 						for _, f := range ExtractForms(src, it.u) {
 							if k := formKey(f); !seenForms[k] {
 								seenForms[k] = true
@@ -318,6 +393,16 @@ func CrawlOpts(ctx context.Context, eng *engine.Engine, target string, cfg Crawl
 							}
 						}
 					}
+				case isMap:
+					sm, eps, routes, _ := mineSourceMap(it.u.String(), resp.Body)
+					stats.SourceMaps = append(stats.SourceMaps, sm)
+					raws = append(raws, eps...)
+					for _, r := range routes {
+						if !seenRoute[r] {
+							seenRoute[r] = true
+							stats.Routes = append(stats.Routes, r)
+						}
+					}
 				case strings.Contains(ct, "javascript") || strings.HasSuffix(lowerPath, ".js") || strings.HasSuffix(lowerPath, ".mjs"):
 					raws = append(raws, jsEndpoints(resp.Body)...)
 					for _, r := range wordlist.RouteDefs(resp.Body) {
@@ -326,10 +411,47 @@ func CrawlOpts(ctx context.Context, eng *engine.Engine, target string, cfg Crawl
 							stats.Routes = append(stats.Routes, r)
 						}
 					}
+					chunks := chunkRefs(it.u.Path, resp.Body)
+					stats.Chunks += len(chunks)
+					assetRaws = append(assetRaws, chunks...)
+					if strings.HasSuffix(lowerPath, "_buildmanifest.js") {
+						pages, templates, nchunks := nextManifest(resp.Body)
+						raws = append(raws, pages...)
+						assetRaws = append(assetRaws, nchunks...)
+						for _, r := range templates {
+							if !seenRoute[r] {
+								seenRoute[r] = true
+								stats.Routes = append(stats.Routes, r)
+							}
+						}
+					}
+					// Its source map: named by the script, or guessed next
+					// to it (kept only if it really is one, see isMap).
+					switch ref := sourceMapRef(resp.Body, resp.Header); {
+					case strings.HasPrefix(ref, "data:"):
+						if sm, eps, routes, ok := mineSourceMap(it.u.String()+" (inline)", parseInlineMap(ref)); ok {
+							stats.SourceMaps = append(stats.SourceMaps, sm)
+							raws = append(raws, eps...)
+							for _, r := range routes {
+								if !seenRoute[r] {
+									seenRoute[r] = true
+									stats.Routes = append(stats.Routes, r)
+								}
+							}
+						}
+					case ref != "":
+						if abs := absoluteAgainst(it.u, ref); abs != "" {
+							assetRaws = append(assetRaws, abs)
+						}
+					default:
+						assetRaws = append(assetRaws, it.u.Path+".map")
+					}
 				}
 				raws = append(raws, headerLinks(resp.Header)...)
 			}
-			for _, raw := range raws {
+			nRaws := len(raws)
+			raws = append(raws, assetRaws...)
+			for ri, raw := range raws {
 				abs := resolveIn(it.u, raw, hostOK)
 				if abs == nil {
 					continue
@@ -339,6 +461,10 @@ func CrawlOpts(ctx context.Context, eng *engine.Engine, target string, cfg Crawl
 					continue
 				}
 				seen[key] = true
+				if cfg.AvoidLogout && auth.IsLogout(abs.Path) {
+					stats.LogoutSkipped++
+					continue
+				}
 				if cfg.MaxSimilar > 0 {
 					pat := URLPattern(abs)
 					if perPattern[pat] >= cfg.MaxSimilar {
@@ -350,7 +476,11 @@ func CrawlOpts(ctx context.Context, eng *engine.Engine, target string, cfg Crawl
 					}
 					perPattern[pat]++
 				}
-				next = append(next, item{u: abs, depth: it.depth + 1})
+				d := it.depth + 1
+				if ri >= nRaws {
+					d = it.depth
+				}
+				next = append(next, item{u: abs, depth: d})
 			}
 		}
 		frontier = next

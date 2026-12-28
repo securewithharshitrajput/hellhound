@@ -5,11 +5,11 @@ package report
 
 import (
 	"github.com/securewithharshitrajput/hellhound/internal/style"
+	"sort"
 
 	"encoding/json"
 	"fmt"
 	"io"
-	"sort"
 
 	"github.com/securewithharshitrajput/hellhound/internal/analyze"
 	"github.com/securewithharshitrajput/hellhound/internal/discover"
@@ -54,6 +54,28 @@ type JSONReport struct {
 	Passive []discover.PassiveLive `json:"passive,omitempty"`
 	// Suppressed are the clusters of responses filtered out (-explain-cal).
 	Suppressed []JSONSuppressed `json:"suppressed,omitempty"`
+	// APICalls are the background requests rendered pages made (-render).
+	APICalls []discover.BrowserRequest `json:"api_calls,omitempty"`
+	// SourceMaps are the exposed source maps the crawl read.
+	SourceMaps []discover.SourceMap `json:"source_maps,omitempty"`
+}
+
+// AddCrawlStats records what the browser and the bundle miner found.
+func (r *JSONReport) AddCrawlStats(s discover.CrawlStats) {
+	for _, c := range s.APICalls {
+		c.URL, c.Route = Clean(c.URL), Clean(c.Route)
+		r.APICalls = append(r.APICalls, c)
+	}
+	for _, m := range s.SourceMaps {
+		m.URL = Clean(m.URL)
+		for i := range m.Files {
+			m.Files[i] = Clean(m.Files[i])
+		}
+		for i := range m.Endpoints {
+			m.Endpoints[i] = Clean(m.Endpoints[i])
+		}
+		r.SourceMaps = append(r.SourceMaps, m)
+	}
 }
 
 // JSONCrawl is one crawled URL.
@@ -72,7 +94,11 @@ func (r *JSONReport) AddCrawl(crawl []discover.CrawlResult, forms []discover.For
 }
 
 // AddKnown records the hits that are pages the site already publishes.
+// They are listed by URL, so the report does not depend on the order the
+// answers arrived in.
 func (r *JSONReport) AddKnown(results []discover.Result) {
+	results = append([]discover.Result(nil), results...)
+	sort.SliceStable(results, func(i, j int) bool { return results[i].URL < results[j].URL })
 	for _, k := range results {
 		r.Known = append(r.Known, toJSONFinding(k))
 	}

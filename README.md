@@ -61,7 +61,7 @@ On the classic site hellhound also classifies what it found — 5 sensitive file
 
 Raw speed, plain 404 server, 30,000 words, no recursion: hellhound ≈ 90,000 req/s, ffuf ≈ 47,000 req/s.
 
-Where they are still ahead: ffuf's interactive console (pause a scan and change filters); katana's browser that actually *clicks* through pages and submits POST/JS-driven forms (hellhound's `-render` reads the rendered DOM and it auto-submits only idempotent GET forms), its authenticated crawling from a recorded login, and its Wappalyzer-scale technology detection. On the soft-404 site hellhound takes 0.5s to ffuf's 0.2s — ffuf is faster only because it filters nothing (3,605 false positives); hellhound took 4.6s before a per-response regex compile was removed.
+Where they are still ahead: ffuf's console can change any filter mid-scan (hellhound's pauses, re-rates and promotes filtered clusters); katana's browser clicks through pages and submits POST/JS-driven forms, which hellhound's `-render` never does by design (it blocks every write the page attempts); katana can log in by itself from a username and password, where hellhound takes the session you give it; and katana has Wappalyzer-scale technology detection. On the soft-404 site hellhound takes 0.5s to ffuf's 0.2s — ffuf is faster only because it filters nothing (3,605 false positives); hellhound took 4.6s before a per-response regex compile was removed.
 
 ## How calibration actually works
 
@@ -140,6 +140,9 @@ hellhound -u https://target.tld -x http://127.0.0.1:8080 -k -rate 20
 
 # Authenticated scan behind an auth header, self-signed dev cert
 hellhound -u https://staging.internal -H "Authorization: Bearer <token>" -k
+
+# Authenticated scan from a credentials file, with session-expiry detection
+hellhound -u https://staging.internal -auth-profile auth.conf -auth-name admin -session -crawl -resume scan.state
 
 # Save structured output — JSON, CSV, and SARIF (for CI code scanning) at once
 hellhound -u http://target.tld -json out.json -csv out.csv -sarif out.sarif
@@ -240,7 +243,7 @@ The banner at the top is randomized per run (Metasploit-style rotating tips) and
 | `-fs` | — | Never report responses whose body is exactly this many bytes: `-fs 0,1234` |
 | `-scope` | — | Scope file: the hosts and paths the scan may touch, with `!` exclusions. Enforced on every request (see [Scope](#scope)) |
 | `-resume` | — | State file, saved after every completed directory and every 10 seconds inside one. If it exists, the scan continues from it (see [Resume](#resume)) |
-| `-render` | `false` | With `-crawl`: render each page in a local headless Chrome/Chromium and follow links that only exist after its JavaScript ran (see [Rendering](#rendering)) |
+| `-render` | `false` | With `-crawl`: drive each page in a local headless Chrome/Chromium — follow links that exist only after its JavaScript ran, capture its XHR/fetch/WebSocket/GraphQL calls, visit its client-side routes; strictly read-only (see [Rendering](#rendering)) |
 | `-render-browser` | auto | Path or name of the browser binary for `-render` |
 | `-config` | — | Config file, one `name = value` per line for any flag; the command line overrides it |
 | `-profile` | — | Preset defaults: `quick`, `deep` or `gentle`; a config file and the command line override it |
@@ -258,6 +261,8 @@ The banner at the top is randomized per run (Metasploit-style rotating tips) and
 | `-passive` | `false` | Also collect the URLs public archives recorded for the host — Wayback Machine, Common Crawl, AlienVault OTX — check which still answer, and feed them to the crawl and the wordlist. **Sends the hostname to those services.** OTX needs a free key in `OTX_API_KEY` |
 | `-passive-sources` | `wayback,commoncrawl,otx` | Archives to query with `-passive` |
 | `-passive-max` | `2000` | Most archived URLs checked on the live site (similar URLs are first capped per pattern by `-crawl-similar`) |
+| `-auth-profile` | | File of named credential profiles (cookies, bearer token, basic auth, headers) used by every phase, with session-expiry detection (see [Authenticated scans](#authenticated-scans)) |
+| `-auth-name` | | Profile to use from `-auth-profile` (default: the only one, or `[default]`) |
 | `-session` | `false` | Keep the cookies the site sets and send them back, like a browser — for sites that hand out a session or anti-bot cookie on the first visit |
 | `-subdomains` | `false` | Let the crawl and `-passive` cover the target's root domain and all its subdomains (`www.example.com` → `api.example.com`); fuzzing stays on `-u`. Use with a tight `-scope` on shared domains |
 | `-X` | `GET` (`POST` with `-d`) | HTTP method in FUZZ mode |
@@ -404,6 +409,36 @@ hellhound -u https://target.tld -w big.txt -resume scan.state
 
 The state file is written (atomically) each time a directory finishes, every 10 seconds inside a directory, and when the scan is interrupted. If the scan is interrupted, run the same command again: completed directories and their findings are loaded, and the scan continues inside the directory that was in progress, without sending again the requests that were already answered (at most the few that were in flight when it stopped are repeated). On a large wordlist against a slow or rate-limited target, that is the difference between losing seconds and losing hours. The saved scan's wordlist, extensions, depth and calibration size are reused so the continuation tests the same candidates. The file is removed when the scan completes, and a state file from a different target is rejected.
 
+## Authenticated scans
+
+Most of an application sits behind its login. `-auth-profile` reads credentials from a file, so they stay out of your shell history and can be renewed while a scan runs:
+
+```ini
+# auth.conf — chmod 600 (hellhound warns if other users can read it)
+[admin]
+cookie = session=8f2c...; csrftoken=Zk1...   # repeatable
+header = X-Tenant: acme                      # repeatable
+check  = /account                            # a page only a logged-in user sees
+
+[api]
+bearer = $API_TOKEN                          # $VAR and ${VAR} come from the environment
+check  = /api/v1/me
+
+[reader]
+basic  = reader:${READER_PASSWORD}
+login  = /corp/portal                        # an extra login path for this site
+```
+
+The profile is used by every phase: the crawl, fuzzing, the security checks and the `-render` browser. hellhound prints only what a profile carries (`profile admin: cookies session, csrftoken; header(s) X-Tenant`), never a value. With `-session`, the profile's cookies seed the cookie jar, so a session cookie the site rotates as you use it stays current. Without it they are sent as a fixed `Cookie` header. Command-line `-H` headers win over the profile's.
+
+At the start, hellhound requests the `check` page once to make sure the credentials work. Words and links that would end the session (`logout`, `signout`, `/session/destroy`...) are left out of the scan.
+
+**Session-expiry detection.** Sessions expire mid-scan. When they do, every guess starts answering `401`/`403` or redirecting to the login page. Those answers differ from the logged-in "not found" page, so a fuzzer reports thousands of them while every page behind the login goes untested. hellhound watches for the shift. Answers that look logged out (401/403, a redirect to a login or SSO page, a page with a password field) are held back, not reported. After a run of them, one request to the `check` page settles it:
+
+- **The session is still valid**: the site really answers that way. The held answers are asked once more (a session that only blipped now answers normally) and then reported as usual, and hellhound becomes slower to suspect that site again.
+- **The session expired, in a terminal**: the scan pauses and says so. Put fresh credentials in the profile file and press `p`. hellhound re-reads the file, checks the new session, sends the held requests again and carries on. Requests that were sent with the old credentials are sent again too, so nothing answered by the expired session is reported.
+- **The session expired, unattended** (`-silent`, CI, a pipe): directory discovery stops and exits with code 3. Nothing answered after the expiry is reported, and the security checks and API probing are skipped because they would run logged out. With `-resume`, renew the credentials and run the same command again: the scan continues exactly where the session ended.
+
 ## Interactive console
 
 When hellhound runs in a terminal (both the keyboard and the screen; not with `-silent`, piped input, or `-no-interactive`), single keys steer the scan without restarting it:
@@ -494,12 +529,21 @@ The crawl also starts from the pages the site names itself: every sitemap URL an
 
 ## Rendering
 
-A single-page app's HTML is an empty shell; its links exist only after its scripts run. `-crawl -render` loads each crawled page in a Chrome or Chromium **already installed on your machine** (headless) and follows the links found in the resulting DOM. Nothing is downloaded or bundled and hellhound has no Go dependency for this.
+A single-page app's HTML is an empty shell: its links, and most of its API calls, exist only once its scripts run. `-crawl -render` loads each crawled page in a Chrome or Chromium **already installed on your machine** (headless) and drives it over the DevTools protocol, with a small client written for hellhound (no Go dependency, nothing downloaded or bundled):
 
-- The crawler still fetches every page itself, so scope rules, rate limits, headers and status handling apply as usual; the browser only contributes links.
-- The browser is confined to the target's hostname: other hostnames are made unresolvable, so third-party scripts, trackers and fonts are not fetched.
-- It runs with its own sandbox enabled, in a throw-away profile that is deleted afterwards; hellhound refuses to render as root rather than disable the sandbox.
-- Limits: the browser does not send your `-H` headers (pages are rendered as an anonymous visitor), it does load same-host sub-resources of the pages it renders, and each page costs a browser start (about a second), up to three in parallel.
+- **Background requests.** Every XHR, `fetch`, WebSocket and EventSource the page makes while it loads is recorded, including API URLs that never appear as a string in any file because the bundle assembles them at run time. They are listed in a `[browser]` section (and as `api_calls` in JSON, `api_call` records in JSONL), crawled when they are GET requests, and their path segments and query names become fuzz words.
+- **Client-side routes.** After the page settles, up to 12 of its router links are visited inside the app (`history.pushState`, or a hash change), so requests a view only makes when you navigate to it are caught too. Links that look like they log out or delete something are never followed.
+- **Read-only.** Every request the page tries is intercepted. GET, HEAD and OPTIONS go through; so does a GraphQL request that is a *query*. A POST, PUT, PATCH or DELETE, a GraphQL mutation, and any request to another host are blocked before they leave the browser, and listed as `a write: recorded, not sent`. Dialogs are dismissed, popups are not opened.
+- **Confined.** The browser can only resolve the target's hostname (with `-subdomains`, the root domain and its subdomains): third-party scripts, trackers and fonts are never fetched.
+- **Credentials.** Your `-H` headers and `-auth-profile` credentials are sent with the browser's requests, so authenticated pages render as the logged-in user.
+- **Clean up.** One browser serves the whole crawl (pages render in parallel tabs, up to three at a time), in a throw-away profile deleted afterwards. It runs in its own process group and is killed with it on exit, timeout or Ctrl+C. On Linux it also dies if hellhound itself is killed, so no orphaned Chrome is left behind. It keeps its own sandbox; hellhound refuses to render as root rather than disable it.
+
+### Bundles, chunks and source maps
+
+The crawl reads what modern bundlers ship, with or without `-render`:
+
+- **Lazy chunks.** The chunk table in a webpack runtime (`{12:"4f2a1b",37:"c0de99"}`), Vite's dynamic `import()` and `__vite__mapDeps` lists, and Next.js's `_buildManifest.js` all name JavaScript files that only load when a user opens a particular screen. hellhound fetches them and mines them like any other script; the endpoints inside them are often found nowhere else.
+- **Source maps.** A `SourceMap`/`X-SourceMap` header, a `//# sourceMappingURL=` comment (including inline `data:` maps), or simply `<script>.map` next to the script is fetched (up to 16 MB) and parsed. The original file names are listed. If the map embeds the original source code (`sourcesContent`), that code is mined for API paths and router definitions, ignoring `node_modules` and import statements. An exposed map is reported as a `source-map` security finding, MEDIUM when it carries the source code.
 
 ## Behaviour on difficult targets
 

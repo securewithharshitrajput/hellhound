@@ -25,10 +25,15 @@ type Runner struct {
 	interactive bool
 	stop        context.CancelFunc // ends the run like Ctrl+C (console q)
 	phase       phaseName
-	discMu      sync.Mutex // guards disc for the console goroutine
-	cfg         engine.Config
-	eng         *engine.Engine
-	em          *emitter
+	// loginCheck is the page that tells a live session from an expired
+	// one (-auth-profile), and loginStart its answer at the start.
+	loginCheck     string
+	loginStart     engine.Response
+	sessionExpired bool
+	discMu         sync.Mutex // guards disc for the console goroutine
+	cfg            engine.Config
+	eng            *engine.Engine
+	em             *emitter
 
 	ctx     context.Context // cancelled on Ctrl+C
 	scanCtx context.Context // also bounded by -max-time (discovery phases only)
@@ -43,6 +48,7 @@ type Runner struct {
 	passiveLive  []discover.PassiveLive
 	crawlResults []discover.CrawlResult
 	crawlForms   []discover.Form
+	crawlStats   discover.CrawlStats
 	crawlRoutes  []string
 	exts         []string
 	rootSens     []discover.SecurityFinding
@@ -65,7 +71,7 @@ func NewRunner(o *options) (*Runner, error) {
 	cfg.Concurrency = o.concurrency
 	cfg.Timeout = o.timeout
 	cfg.InsecureSkipVerify = o.insecure
-	cfg.DefaultHeaders = o.headers
+	cfg.DefaultHeaders = r.requestHeaders(o.profile)
 	cfg.MaxBodyBytes = int64(o.maxBodyKB) * 1024
 	cfg.ProxyURL = o.proxyURL
 	cfg.RatePerSec = o.rate
@@ -109,6 +115,26 @@ func NewRunner(o *options) (*Runner, error) {
 		return nil, err
 	}
 	r.cfg, r.eng = cfg, eng
+	if p := o.profile; p != nil {
+		if o.session && len(p.Cookies) > 0 {
+			// With -session the profile's cookies seed the jar, so the
+			// target's Set-Cookie answers (a rotated session id) keep them
+			// current across crawl and fuzzing.
+			if u, err := url.Parse(o.baseURL); err == nil {
+				eng.SetCookies(u, p.Cookies)
+			}
+		}
+		ui.Printf("hellhound: authenticated scan with %s (from %s)\n", p.Describe(), o.authFile)
+	}
+	if o.browser != nil {
+		o.browser.Headers = r.browserHeaders(o.profile)
+		host := strings.Split(targetHost, ":")[0]
+		o.browser.Hosts = []string{host}
+		if o.subdomains {
+			root := discover.RootDomain(host)
+			o.browser.Hosts = []string{root, "*." + root}
+		}
+	}
 	r.interactive = interactiveAllowed(o)
 	ui.StartProgress(!o.noProgress, eng.Sent.Load)
 
@@ -137,7 +163,15 @@ func (r *Runner) Engine() *engine.Engine { return r.eng }
 // Close releases the engine's idle connections and flushes output.
 func (r *Runner) Close() {
 	r.em.flush()
+	r.closeBrowser()
 	r.eng.Close()
+}
+
+// closeBrowser stops the rendering browser, if one was started.
+func (r *Runner) closeBrowser() {
+	if r.o.browser != nil {
+		r.o.browser.Close()
+	}
 }
 
 // Run executes every phase in order and returns the process exit code:
@@ -145,6 +179,7 @@ func (r *Runner) Close() {
 func (r *Runner) Run(ctx context.Context) int {
 	ctx, r.stop = context.WithCancel(ctx)
 	defer r.stop()
+	defer r.closeBrowser() // also on a panic: no browser outlives the scan
 	r.ctx = ctx
 	if r.interactive {
 		meter := &rateMeter{}
@@ -177,6 +212,7 @@ func (r *Runner) Run(ctx context.Context) int {
 	r.phase.set("crawling")
 	r.Crawl()
 	r.Extensions()
+	r.dropLogoutWords()
 	r.phase.set("sensitive-file checks")
 	r.RootSensitive()
 	r.phase.set("directory discovery")
@@ -218,6 +254,7 @@ func (r *Runner) Preflight() (int, bool) {
 		ui.Println("hellhound: nothing was scanned (check the URL, scheme and port; use -k for a self-signed certificate on an authorized dev/staging target)")
 		return 1, false
 	}
+	r.checkLogin()
 	return 0, true
 }
 
@@ -342,6 +379,7 @@ func (r *Runner) Passive() {
 // structured report/output files, not just the [crawl] text.
 func (r *Runner) Crawl() {
 	o := r.o
+	crawlAvoidLogout = r.authenticated()
 	if r.scanCtx.Err() == nil && o.crawl {
 		seeds := append(append([]string(nil), r.ms.SitemapPaths...), r.ms.RobotsPaths...)
 		for _, p := range r.passiveLive {
@@ -349,8 +387,10 @@ func (r *Runner) Crawl() {
 		}
 		var cs discover.CrawlStats
 		r.crawlResults, cs = runCrawl(r.scanCtx, r.eng, o.baseURL, o.crawlDepth, o.crawlMax, o.crawlSimilar, o.showAssets, o.renderer, seeds, r.em)
-		r.crawlForms, r.crawlRoutes = cs.Forms, cs.Routes
-		if cw := discover.WordsFromCrawl(r.crawlResults); len(cw) > 0 {
+		r.crawlForms, r.crawlRoutes, r.crawlStats = cs.Forms, cs.Routes, cs
+		cw := discover.WordsFromCrawl(r.crawlResults)
+		cw = append(cw, discover.WordsFromCrawlStats(cs)...)
+		if len(cw) > 0 {
 			before := len(r.words)
 			prev := r.words
 			r.words = wordlist.Merge(r.words, cw)
@@ -435,6 +475,9 @@ func (r *Runner) Discover() (int, bool) {
 	if o.state != nil {
 		opts.Resume = &o.state.Checkpoint
 	}
+	if r.loginCheck != "" {
+		opts.Session = &discover.SessionGuard{CheckURL: r.loginCheck, Start: r.loginStart, LoginPaths: o.profile.LoginPaths, OnExpired: r.onSessionExpired}
+	}
 	d := discover.New(r.eng, opts)
 	r.discMu.Lock()
 	r.disc = d
@@ -451,10 +494,14 @@ func (r *Runner) Discover() (int, bool) {
 		return 1, false
 	}
 	r.results = results
-	r.interrupted = r.ctx.Err() != nil
+	r.sessionExpired = r.disc.SessionExpired()
+	r.interrupted = r.ctx.Err() != nil || r.sessionExpired
 	timedOut := !r.interrupted && r.scanCtx.Err() != nil
 	if r.interrupted || timedOut {
 		why := "interrupted"
+		if r.sessionExpired {
+			why = "stopped because the session expired"
+		}
 		if timedOut {
 			why = fmt.Sprintf("reached -max-time %s", o.maxTime)
 		}
@@ -508,6 +555,7 @@ func (r *Runner) Summarize() {
 	r.rep.AddCrawl(r.crawlResults, r.crawlForms)
 	r.rep.Passive = r.passiveLive
 	r.rep.Routes = r.crawlRoutes
+	r.rep.AddCrawlStats(r.crawlStats)
 	if o.explainCal {
 		r.rep.AddCalibration(r.listed, r.disc.Clusters())
 	}
@@ -525,10 +573,15 @@ func (r *Runner) Security() {
 	if r.o.noSecurity {
 		return
 	}
+	if r.sessionExpired {
+		ui.Println("hellhound: security checks skipped: the session has expired, so they would run logged out")
+		return
+	}
 	allResults := append([]discover.Result{}, r.results...)
 	allResults = append(allResults, discover.AsResults(r.crawlResults)...)
 	found := runSecurityScans(r.ctx, r.eng, r.o.baseURL, allResults, r.rootSens, r.interrupted)
 	found = append(found, discover.ClassifyForms(r.crawlForms)...)
+	found = append(found, discover.ClassifySourceMaps(r.crawlStats.SourceMaps)...)
 	r.rep.SecurityFindings = report.CleanFindings(found)
 }
 
@@ -545,7 +598,7 @@ func (r *Runner) Report() {
 		r.em.findings(r.rep, r.listed, r.hiddenKnown)
 	}
 
-	if ctx.Err() == nil {
+	if ctx.Err() == nil && !r.sessionExpired {
 		runAPIDiscovery(ctx, r.eng, o.baseURL, r.em)
 	}
 
@@ -564,6 +617,9 @@ func (r *Runner) Report() {
 func (r *Runner) Finish() int {
 	if n := r.eng.Blocked.Load(); n > 0 {
 		ui.Printf("hellhound: %d request(s) were not sent because they fell outside the allowed scope\n", n)
+	}
+	if r.sessionExpired {
+		return 3 // stopped: the session expired (progress kept with -resume)
 	}
 	if r.interrupted {
 		// Partial results were printed and written, but the scan did not

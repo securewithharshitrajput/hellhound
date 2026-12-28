@@ -1,6 +1,6 @@
 //go:build windows
 
-package render
+package cdp
 
 import "os/exec"
 

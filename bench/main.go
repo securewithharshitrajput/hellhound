@@ -38,6 +38,7 @@ type result struct {
 	Elapsed        time.Duration
 	Missed, FPList []string
 	Security       map[string]int
+	Note           string
 	Err            string
 }
 
@@ -67,6 +68,9 @@ func main() {
 
 	sites := buildSites()
 	for _, s := range sites {
+		if s.Setup != nil {
+			s.Setup(work)
+		}
 		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", s.Port))
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "bench:", err)
@@ -115,15 +119,22 @@ func main() {
 					}
 				}
 			}
-			found, sec, err := run(tool, hh, base, wordlists, mode, fuzz, out, *timeout)
+			var extra []string
+			for _, a := range s.Args[tool] {
+				extra = append(extra, strings.ReplaceAll(a, "{work}", work))
+			}
+			found, sec, err := run(tool, hh, base, wordlists, mode, fuzz, out, *timeout, extra)
 			r := score(s, tool, found)
 			r.Elapsed, r.Requests, r.Security = time.Since(start), s.requests.Load(), sec
+			if s.Note != nil {
+				r.Note = s.Note()
+			}
 			if err != nil {
 				r.Err = err.Error()
 			}
 			results = append(results, r)
 			fmt.Fprintf(os.Stderr, "bench: %-12s %-10s found %2d/%-2d  false+ %-5d  requests %-6d  %s %s\n",
-				s.Name, tool, r.TP, r.Truth, r.FP, r.Requests, r.Elapsed.Round(100*time.Millisecond), r.Err)
+				s.Name, tool, r.TP, r.Truth, r.FP, r.Requests, r.Elapsed.Round(100*time.Millisecond), r.Err+" "+r.Note)
 		}
 	}
 	report := render(sites, results)
@@ -144,7 +155,7 @@ func contains(list []string, s string) bool {
 }
 
 // run executes one tool and returns the URL paths it reported.
-func run(tool, hh, base string, wordlists []string, mode string, fuzz bool, out string, limit time.Duration) ([]string, map[string]int, error) {
+func run(tool, hh, base string, wordlists []string, mode string, fuzz bool, out string, limit time.Duration, extra []string) ([]string, map[string]int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	var cmd *exec.Cmd
@@ -167,9 +178,10 @@ func run(tool, hh, base string, wordlists []string, mode string, fuzz bool, out 
 		} else {
 			args = append(args, "-w", wordlists[0], "-recursion", "-recursion-depth", "2")
 		}
-		cmd = exec.CommandContext(ctx, "ffuf", args...)
+		cmd = exec.CommandContext(ctx, "ffuf", append(args, extra...)...)
 	case "katana":
-		cmd = exec.CommandContext(ctx, "katana", "-u", base, "-d", "3", "-jc", "-kf", "all", "-silent", "-nc", "-o", out+".txt")
+		args := append([]string{"-u", base, "-d", "3", "-jc", "-kf", "all", "-silent", "-nc", "-duc", "-o", out + ".txt"}, extra...)
+		cmd = exec.CommandContext(ctx, "katana", args...)
 	case "hellhound":
 		args := []string{"-u", base, "-json", out + ".json", "-no-banner", "-no-progress", "-no-color"}
 		if fuzz {
@@ -182,7 +194,7 @@ func run(tool, hh, base string, wordlists []string, mode string, fuzz bool, out 
 		} else {
 			args = append(args, "-w", wordlists[0], "-crawl", "-depth", "2")
 		}
-		cmd = exec.CommandContext(ctx, hh, args...)
+		cmd = exec.CommandContext(ctx, hh, append(args, extra...)...)
 	default:
 		return nil, nil, fmt.Errorf("unknown tool %q", tool)
 	}
@@ -231,6 +243,12 @@ func run(tool, hh, base string, wordlists []string, mode string, fuzz bool, out 
 			Known []struct {
 				URL string `json:"url"`
 			} `json:"known"`
+			APICalls []struct {
+				URL string `json:"url"`
+			} `json:"api_calls"`
+			SourceMaps []struct {
+				URL string `json:"url"`
+			} `json:"source_maps"`
 			Security []struct {
 				Type string `json:"type"`
 			} `json:"security_findings"`
@@ -249,6 +267,12 @@ func run(tool, hh, base string, wordlists []string, mode string, fuzz bool, out 
 		}
 		for _, k := range doc.Known {
 			urls = append(urls, k.URL)
+		}
+		for _, a := range doc.APICalls {
+			urls = append(urls, a.URL)
+		}
+		for _, m := range doc.SourceMaps {
+			urls = append(urls, m.URL)
 		}
 		for _, f := range doc.Security {
 			sec[f.Type]++
@@ -368,6 +392,15 @@ func render(sites []*site, rs []result) string {
 			if len(r.FPList) > 0 {
 				fmt.Fprintf(&b, "\n%s false positives include: `%s`", r.Tool, strings.Join(r.FPList, "` `"))
 			}
+		}
+		var notes []string
+		for _, r := range rows {
+			if r.Note != "" {
+				notes = append(notes, fmt.Sprintf("%s: %s", r.Tool, r.Note))
+			}
+		}
+		if len(notes) > 0 {
+			fmt.Fprintf(&b, "\n\nMeasured by the site: %s.", strings.Join(notes, "; "))
 		}
 		for _, r := range rows {
 			if r.Tool == "hellhound" && len(s.Security) > 0 {

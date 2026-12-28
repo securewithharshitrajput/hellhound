@@ -4,10 +4,14 @@ import (
 	"fmt"
 	"math/rand"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/securewithharshitrajput/hellhound/testsites"
 )
 
 // site is one benchmark target: a handler with a known ground truth.
@@ -38,9 +42,17 @@ type site struct {
 	Mode         string
 	FuzzPathFFUF string
 	Words        []string
-	handler      http.Handler
-	requests     atomic.Int64
-	reset        func()
+	// Args are extra arguments per tool (for instance credentials), with
+	// {work} replaced by the bench's work directory.
+	Args map[string][]string
+	// Setup prepares files the Args use (an auth profile), in work.
+	Setup func(work string)
+	// Note, if set, reports something the site measured during a run
+	// (writes that reached it, sessions a tool ended), for the report.
+	Note     func() string
+	handler  http.Handler
+	requests atomic.Int64
+	reset    func()
 }
 
 func (s *site) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -332,6 +344,9 @@ func roleWords() []string {
 
 func buildSites() []*site {
 	limited, resetLimiter := limitedHandler()
+	spa, spaDeep := testsites.NewSpaDeep()
+	var spaBase int64
+	app := testsites.NewAuthApp(1500, 200, 0)
 	return []*site{
 		{Name: "classic", About: "hard 404s, real directories, leaked files, test copy", Port: 8901, Truth: classicTruth,
 			Neutral: []string{"/"}, Security: []string{"sensitive-file", "dir-listing", "exposed-copy", "insecure-form"}, handler: classicHandler()},
@@ -348,5 +363,25 @@ func buildSites() []*site {
 			Truth:    map[string]string{"u=admin&r=root": "param", "u=bob&r=user": "param", "u=carol&r=admin": "param"},
 			FuzzPath: "/api/access?u=FUZZ&r=FUZZ2", FuzzPathFFUF: "/api/access?u=W1&r=W2",
 			Words: userWords(), Words2: roleWords(), Mode: "clusterbomb", handler: multiHandler()},
+		{Name: "spa-deep", About: "bundled SPA: lazy chunks, an exposed source map, API calls built at run time or fired on route change, GraphQL, a WebSocket, writes a scanner must not send", Port: 8907,
+			Truth: testsites.SpaDeepTruth, Neutral: testsites.SpaDeepNeutral, Security: []string{"source-map"},
+			Args:    map[string][]string{"hellhound": {"-render"}, "katana": {"-hl", "-nos"}},
+			handler: spaDeep,
+			reset:   func() { spaBase = spa.Writes() },
+			Note: func() string {
+				return fmt.Sprintf("%d write request(s) (POST, GraphQL mutation) reached the server", spa.Writes()-spaBase)
+			}},
+		{Name: "auth-app", About: "app behind a login: every path redirects to /login without a session; sliding session cookie renewed as it is used; /logout linked from the home page", Port: 8908,
+			Truth: testsites.AuthAppTruth, Neutral: testsites.AuthAppNeutral,
+			Setup: func(work string) {
+				os.WriteFile(filepath.Join(work, "auth-app.conf"), []byte("[bench]\ncookie = sid="+testsites.AuthStartCookie+"\ncheck = /account\n"), 0o600)
+			},
+			Args: map[string][]string{
+				"hellhound": {"-auth-profile", "{work}/auth-app.conf", "-session"},
+				"ffuf":      {"-H", "Cookie: sid=" + testsites.AuthStartCookie},
+				"katana":    {"-H", "Cookie: sid=" + testsites.AuthStartCookie},
+			},
+			handler: app, reset: app.Reset,
+			Note: func() string { return fmt.Sprintf("%d session(s) ended by requesting /logout", app.Logouts()) }},
 	}
 }

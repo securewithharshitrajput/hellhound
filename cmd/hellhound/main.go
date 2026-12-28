@@ -74,6 +74,9 @@ func (h headerFlag) Set(v string) error {
 // target's root domain and its subdomains.
 var crawlSubdomains bool
 
+// crawlAvoidLogout: the crawl carries credentials, so logout links are not followed.
+var crawlAvoidLogout bool
+
 func main() {
 	o, code, exit := parseCLI(os.Args[1:])
 	if exit {
@@ -503,7 +506,7 @@ func runCrawl(ctx context.Context, eng *engine.Engine, baseURL string, depth, ma
 	ui.Printf("\nhellhound: crawling %s for linked pages (max depth %d, max %d pages)...\n", baseURL, depth, maxPages)
 	renderErrs := 0
 	results, stats := discover.CrawlOpts(ctx, eng, baseURL, discover.CrawlConfig{
-		MaxDepth: depth, MaxPages: maxPages, Render: render, MaxSimilar: maxSimilar, Seeds: seeds, Subdomains: crawlSubdomains,
+		MaxDepth: depth, MaxPages: maxPages, Render: render, MaxSimilar: maxSimilar, Seeds: seeds, Subdomains: crawlSubdomains, AvoidLogout: crawlAvoidLogout,
 		OnRenderError: func(pageURL string, err error) {
 			if renderErrs++; renderErrs <= 3 {
 				ui.Printf("hellhound: warning: could not render %s: %s\n", report.Clean(pageURL), report.Clean(err.Error()))
@@ -515,9 +518,15 @@ func runCrawl(ctx context.Context, eng *engine.Engine, baseURL string, depth, ma
 	}
 	if !em.text() {
 		em.crawl(results, stats.Forms)
-		for _, r := range stats.Routes {
-			if em.mode == modeJSONL {
+		if em.mode == modeJSONL {
+			for _, r := range stats.Routes {
 				em.record("route", "", map[string]any{"route": r})
+			}
+			for _, c := range stats.APICalls {
+				em.record("api_call", c.URL, map[string]any{"method": c.Method, "type": c.Type, "status": c.Status, "blocked": c.Blocked, "graphql": c.GraphQL})
+			}
+			for _, m := range stats.SourceMaps {
+				em.record("source_map", m.URL, map[string]any{"sources": m.Sources, "embedded": m.Embedded, "endpoints": len(m.Endpoints)})
 			}
 		}
 		ui.Printf("hellhound: crawl done in %s\n", time.Since(start).Round(time.Millisecond))
@@ -565,8 +574,13 @@ func runCrawl(ctx context.Context, eng *engine.Engine, baseURL string, depth, ma
 			}
 		}
 	}
+	if stats.LogoutSkipped > 0 {
+		ui.Printf("hellhound: did not follow %d logout link(s), to keep the session alive\n", stats.LogoutSkipped)
+	}
 	printForms(stats.Forms)
 	printRoutes(stats.Routes)
+	printAPICalls(stats.APICalls)
+	printSourceMaps(stats.SourceMaps, stats.Chunks)
 	ui.Printf("hellhound: crawl done in %s\n", time.Since(start).Round(time.Millisecond))
 	return results, stats
 }
@@ -604,6 +618,62 @@ func printRoutes(routes []string) {
 	}
 	if len(routes) > len(shown) {
 		fmt.Printf("    %s\n", o.Grey(fmt.Sprintf("+ %d more in -json / -jsonl output", len(routes)-len(shown))))
+	}
+}
+
+// printAPICalls lists the background requests rendered pages made.
+func printAPICalls(calls []discover.BrowserRequest) {
+	if len(calls) == 0 {
+		return
+	}
+	o := style.Out
+	fmt.Printf("\n%s %s\n", o.Section("browser"), o.Bold(fmt.Sprintf("%d API call(s) the rendered pages made:", len(calls))))
+	shown := calls
+	if len(shown) > 60 {
+		shown = shown[:60]
+	}
+	for _, c := range shown {
+		tag := c.Type
+		if c.GraphQL != "" {
+			tag += " GraphQL " + c.GraphQL
+		}
+		status := o.Grey("[---]")
+		if c.Status > 0 {
+			status = o.Status(c.Status)
+		}
+		line := fmt.Sprintf("    %s %-7s %s %s", status, c.Method, report.Clean(c.URL), o.Grey("("+tag+")"))
+		if c.Blocked {
+			line += o.Yellow("  ← a write: recorded, not sent")
+		}
+		fmt.Println(line)
+	}
+	if len(calls) > len(shown) {
+		fmt.Printf("    %s\n", o.Grey(fmt.Sprintf("+ %d more in -json / -jsonl output", len(calls)-len(shown))))
+	}
+}
+
+// printSourceMaps lists the exposed source maps read.
+func printSourceMaps(maps []discover.SourceMap, chunks int) {
+	o := style.Out
+	if chunks > 0 {
+		fmt.Printf("\n%s %s\n", o.Section("bundles"), o.Grey(fmt.Sprintf("%d lazy-loaded JavaScript chunk(s) named in the bundles were fetched and mined", chunks)))
+	}
+	for _, m := range maps {
+		what := fmt.Sprintf("%d original file(s)", m.Sources)
+		if m.Embedded {
+			what += ", source code embedded"
+		}
+		fmt.Printf("\n%s %s %s\n", o.Section("source map"), report.Clean(m.URL), o.Grey("("+what+")"))
+		for i, f := range m.Files {
+			if i == 12 {
+				fmt.Printf("    %s\n", o.Grey(fmt.Sprintf("+ %d more file(s) in -json output", len(m.Files)-12)))
+				break
+			}
+			fmt.Printf("    %s\n", report.Clean(f))
+		}
+		if len(m.Endpoints) > 0 {
+			fmt.Printf("    %s %s\n", o.Grey("endpoints in the source:"), report.Clean(strings.Join(m.Endpoints, " ")))
+		}
 	}
 }
 
@@ -727,8 +797,9 @@ func loadScope(path, baseURL string) (*scope.Scope, error) {
 	return sc, nil
 }
 
-// newRenderer prepares page rendering through a local headless browser.
-func newRenderer(browser, proxy string, insecure bool, timeout time.Duration, hasHeaders bool) (discover.Renderer, error) {
+// newRenderer prepares page rendering through a local headless browser
+// (started on first use, one for the whole scan).
+func newRenderer(browser, proxy string, insecure bool, timeout time.Duration) (*render.Chrome, error) {
 	if os.Geteuid() == 0 {
 		return nil, fmt.Errorf("-render cannot be used as root: Chrome's sandbox does not run as root, and rendering untrusted pages without it is unsafe — run hellhound as a normal user")
 	}
@@ -736,12 +807,24 @@ func newRenderer(browser, proxy string, insecure bool, timeout time.Duration, ha
 	if err != nil {
 		return nil, fmt.Errorf("-render: %v", err)
 	}
-	ui.Printf("hellhound: rendering pages with %s (confined to the target host)\n", path)
-	if hasHeaders {
-		ui.Println("hellhound: note: the browser does not send -H headers, so pages are rendered as an anonymous visitor; the crawler's own requests still carry them")
+	ui.Printf("hellhound: rendering pages with %s over DevTools (confined to the target host, read-only: the page's own writes are blocked)\n", path)
+	return &render.Chrome{Path: path, Timeout: timeout + 20*time.Second, Proxy: proxy, Insecure: insecure, UserAgent: "hellhound/" + banner.Version + " (+authorized-testing; headless)"}, nil
+}
+
+// rendererFor adapts the browser to the crawler.
+func rendererFor(c *render.Chrome) discover.Renderer {
+	return func(ctx context.Context, pageURL string) (discover.Rendered, error) {
+		res, err := c.Render(ctx, pageURL)
+		if err != nil {
+			return discover.Rendered{}, err
+		}
+		out := discover.Rendered{DOM: res.DOM, Links: res.Links, Routes: res.Routes}
+		for _, q := range res.Requests {
+			out.Requests = append(out.Requests, discover.BrowserRequest{URL: q.URL, Method: q.Method, Type: q.Type,
+				Status: q.Status, Blocked: q.Blocked, GraphQL: q.GraphQL, Route: q.Route})
+		}
+		return out, nil
 	}
-	c := &render.Chrome{Path: path, Timeout: timeout + 20*time.Second, Proxy: proxy, Insecure: insecure, UserAgent: "hellhound/" + banner.Version + " (+authorized-testing; headless)"}
-	return c.DOM, nil
 }
 
 // parseDelay reads -p: seconds, "0.5", or a range "0.5-2".

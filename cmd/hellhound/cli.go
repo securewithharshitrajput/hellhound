@@ -8,8 +8,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/securewithharshitrajput/hellhound/internal/auth"
 	"github.com/securewithharshitrajput/hellhound/internal/banner"
 	"github.com/securewithharshitrajput/hellhound/internal/discover"
+	"github.com/securewithharshitrajput/hellhound/internal/render"
 	"github.com/securewithharshitrajput/hellhound/internal/scope"
 	"github.com/securewithharshitrajput/hellhound/internal/style"
 	"github.com/securewithharshitrajput/hellhound/internal/wordlist"
@@ -37,6 +39,8 @@ type options struct {
 	targetList                                string
 	jsonl, silent, showKnown                  bool
 	explainCal, noInteractive                 bool
+	authFile, authName                        string
+	profile                                   *auth.Profile // -auth-profile, loaded
 	wordlistMode                              string
 	headers                                   headerFlag
 	matchCodes, filterCodes, filterSizes      string
@@ -61,6 +65,7 @@ type options struct {
 	scope               *scope.Scope
 	state               *scanState
 	renderer            discover.Renderer
+	browser             *render.Chrome // the browser behind renderer, closed by the runner
 }
 
 // parseCLI defines and parses the flags, sets up output (colour, -silent,
@@ -105,7 +110,7 @@ func parseCLI(argv []string) (o *options, code int, exit bool) {
 		scopeFile      = flag.String("scope", "", "scope file: hosts/paths the scan may touch and '!' exclusions; enforced on every request (see README)")
 		resumeFile     = flag.String("resume", "", "state file: saved after every completed directory; if it already exists the scan continues from it instead of starting over")
 		noProgress     = flag.Bool("no-progress", false, "do not draw the live progress line (it is only drawn on a terminal anyway)")
-		renderJS       = flag.Bool("render", false, "with -crawl: also render each page in a local headless Chrome/Chromium and follow links that only exist after its JavaScript ran (single-page apps)")
+		renderJS       = flag.Bool("render", false, "with -crawl: also drive each page in a local headless Chrome/Chromium — follow links that exist only after its JavaScript ran, capture the API calls it makes (XHR, fetch, WebSocket, GraphQL) and visit its client-side routes; read-only: the page's writes are blocked")
 		renderBin      = flag.String("render-browser", "", "path or name of the Chrome/Chromium binary for -render (default: auto-detect)")
 		showVersion    = flag.Bool("version", false, "print the version and exit")
 		maxTime        = flag.Duration("max-time", 0, "stop discovery (mining, crawl, fuzzing) after this long, e.g. 10m, then run the security checks and report; 0 = no limit")
@@ -127,6 +132,8 @@ func parseCLI(argv []string) (o *options, code int, exit bool) {
 		jsonlOut       = flag.Bool("jsonl", false, "print results to stdout as JSON lines — one object per finding, crawled URL, form, security finding and API route — for piping into other tools")
 		silent         = flag.Bool("silent", false, "print only result URLs to stdout, one per line (with -jsonl: only JSON lines); no banner, log or summary — for pipelines")
 		showKnown      = flag.Bool("show-known", false, "also list pages the site already publishes (sitemap, crawled links, homepage assets); by default only discoveries are listed")
+		authFile       = flag.String("auth-profile", "", "file of named credential profiles (cookies, bearer token, basic auth, headers; see README) used by every phase — crawl, fuzzing and the -render browser — with session-expiry detection")
+		authName       = flag.String("auth-name", "", "profile to use from -auth-profile (default: the only one, or [default])")
 		explainCal     = flag.Bool("explain-cal", false, "explain calibration: why each finding was reported (stage, not-found baseline, page-shape distance vs the limit, word ratio or JSON key diff) and a summary of every group of responses filtered out; adds a \"calibration\" object to JSON findings")
 		noInteractive  = flag.Bool("no-interactive", false, "turn off the keyboard console (p pause, +/- rate, s status, c clusters, q stop) that runs when hellhound is in a terminal")
 	)
@@ -160,7 +167,7 @@ func parseCLI(argv []string) (o *options, code int, exit bool) {
 		passive: *passive, passiveSources: *passiveSources, passiveMax: *passiveMax,
 		replayProxy: *replayProxy, session: *session, subdomains: *subdomains,
 		targetList: *targetList, jsonl: *jsonlOut, silent: *silent, showKnown: *showKnown,
-		explainCal: *explainCal, noInteractive: *noInteractive,
+		explainCal: *explainCal, noInteractive: *noInteractive, authFile: *authFile, authName: *authName,
 		wordlistMode: *wordlistMode, headers: headers, args: args,
 		matchCodes: *matchCodes, filterCodes: *filterCodes, filterSizes: *filterSizes,
 		filterWords: *filterWords, filterLines: *filterLines,
@@ -327,6 +334,11 @@ func (o *options) checkInputs(wordlists wordlistFlag) error {
 	if err == nil {
 		o.exts, err = parseExts(o.extStr)
 	}
+	if err == nil && o.authFile != "" {
+		o.profile, err = auth.Load(o.authFile, o.authName, func(w string) { ui.Line("hellhound: warning: %s", w) })
+	} else if err == nil && o.authName != "" {
+		err = fmt.Errorf("-auth-name needs -auth-profile")
+	}
 	if err == nil && o.vhostFile != "" {
 		_, err = readListFile("-vhosts", o.vhostFile)
 	}
@@ -392,7 +404,10 @@ func (o *options) checkFilters(err error) error {
 			o.crawl = true
 			ui.Println("hellhound: -render implies -crawl; crawling enabled")
 		}
-		o.renderer, err = newRenderer(o.renderBin, o.proxyURL, o.insecure, o.timeout, len(o.headers) > 0)
+		o.browser, err = newRenderer(o.renderBin, o.proxyURL, o.insecure, o.timeout)
+		if err == nil {
+			o.renderer = rendererFor(o.browser)
+		}
 	}
 	if err == nil && o.maxTime < 0 {
 		err = fmt.Errorf("-max-time must be 0 (no limit) or positive (got %s)", o.maxTime)
